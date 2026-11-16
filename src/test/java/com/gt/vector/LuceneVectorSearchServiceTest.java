@@ -410,6 +410,51 @@ class LuceneVectorSearchServiceTest {
                 .orElseThrow(() -> new AssertionError("AI 档位没命中小节"));
     }
 
+    // ==================== 敏感块不进检索 ====================
+
+    @Test
+    @DisplayName("标了敏感的块三路都搜不到，AI 档位回源的整篇正文里也没有它")
+    void secretBlockIsInvisibleToEveryChannelAndToAiBody() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖、端口与日志目录。".repeat(30)
+                + "\n\n# 账号\n<!-- ku:bbbb3333 -->\n\n" + "数据库口令是 hunter7，连接串写在这里。".repeat(30) + "\n";
+        String marked = body.replace("<!-- ku:bbbb3333 -->", "<!-- ku:bbbb3333 sensitivity=secret -->");
+
+        NoteDto n = note("mysql", body);
+        n.id = UUID.randomUUID().toString();
+        n.visibility = NoteDto.VISIBILITY_AI;
+        NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        // 基线：没标记时这段确实搜得到，下面那些断言才不是空转
+        List<VectorSearchResult> baseline = svc.search("hunter7 数据库口令", 10);
+        assertTrue(baseline.stream().anyMatch(r -> r.content != null && r.content.contains("hunter7")),
+                "基线没立住: " + baseline);
+
+        n.bodyMd = marked;
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        for (SearchProfile profile : List.of(SearchProfile.HUMAN, SearchProfile.AI)) {
+            List<VectorSearchResult> hits = svc.search("hunter7 数据库口令", 10, profile,
+                    SearchFilter.forProfile(profile));
+            assertTrue(hits.stream().noneMatch(r -> "ku_bbbb3333".equals(r.blockId)), profile + " " + hits);
+            assertTrue(hits.stream().noneMatch(r -> r.content != null && r.content.contains("hunter7")),
+                    profile + " 的结果里漏出了敏感正文: " + hits);
+        }
+
+        // 命中笔记名文档等于命中整篇，回源这条路绕开了索引，必须再剔一次
+        BlockCatalog catalog = new BlockCatalog(tempDir.resolve("kb.db").toString());
+        try (SingleFileBlockRepository repo = new SingleFileBlockRepository(storage, catalog)) {
+            svc.setBlockRepository(repo);
+            VectorSearchResult noteHit = svc.search("mysql", 10, SearchProfile.AI,
+                    SearchFilter.forProfile(SearchProfile.AI)).stream()
+                    .filter(r -> r.blockId.isEmpty()).findFirst().orElseThrow();
+            assertFalse(noteHit.content.contains("hunter7"), noteHit.content);
+            assertTrue(noteHit.content.contains("先装包"), "不该牵连同篇的别的段: " + noteHit.content);
+        }
+    }
+
     // ==================== 混合检索三通道 ====================
 
     private static final String DOCKER = """

@@ -21,6 +21,10 @@ public final class BlockIdCodec {
     public static final String MODEL_PREFIX = "ku_";
     public static final String FILE_PREFIX = "ku:";
 
+    /** 块级敏感标记的属性名与「不进检索」取值，写在 ID 行上：{@code ku:7f3ka2mb sensitivity=secret}。 */
+    public static final String ATTR_SENSITIVITY = "sensitivity";
+    public static final String SENSITIVITY_SECRET = "secret";
+
     private static final Pattern ID_LINE = Pattern.compile(
             "^<!--\\s*ku:([a-z2-7]{8})((?:\\s+\\w+=(?:\"[^\"]*\"|\\S+))*)\\s*-->\\s*$");
     private static final Pattern ATTR = Pattern.compile("(\\w+)=(\"[^\"]*\"|\\S+)");
@@ -68,6 +72,22 @@ public final class BlockIdCodec {
 
     public static String format(String id) {
         return format(IdLine.of(id));
+    }
+
+    /** 这一行是否标了「敏感」：内容不进检索索引，因此也不进 AI 可见范围。 */
+    public static boolean isSecret(IdLine line) {
+        return line != null && SENSITIVITY_SECRET.equalsIgnoreCase(line.attrs().get(ATTR_SENSITIVITY));
+    }
+
+    /** 设置或清除敏感标记，其余属性原样保留。 */
+    public static IdLine withSecret(IdLine line, boolean secret) {
+        Map<String, String> attrs = new LinkedHashMap<>(line.attrs());
+        if (secret) {
+            attrs.put(ATTR_SENSITIVITY, SENSITIVITY_SECRET);
+        } else {
+            attrs.remove(ATTR_SENSITIVITY);
+        }
+        return new IdLine(line.id(), attrs);
     }
 
     /** 模型形态 ID 是否合法：ku_ + 8 位 base32。用户手改过的 ID 靠这个判定去留。 */

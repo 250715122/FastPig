@@ -551,6 +551,9 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * AI 档位回源取完整正文：索引里只存摘要，且超长知识块被二次切分，
      * 命中索引段时要取所属知识块的整块正文，AI 才拿得到完整上下文。
      * 未注入块仓库时保留摘要，检索本身不受影响。
+     *
+     * 命中笔记名文档要单独走 {@link IndexBlocks#withoutSecrets}：那条路拿到的是整篇正文，
+     * 敏感块「不进索引」的拦截对它无效，不剔就等于绕过标记把全文（含口令）交给模型。
      */
     private void fillFullBody(List<VectorSearchResult> results) {
         if (blockRepository == null) {
@@ -558,7 +561,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
         }
         for (VectorSearchResult r : results) {
             if (r.blockId.isEmpty()) {
-                r.content = blockRepository.loadNoteText(r.noteKey);
+                String body = blockRepository.loadNoteText(r.noteKey);
+                r.content = IndexBlocks.withoutSecrets(body, blockRepository.listBlocks(r.noteKey));
             } else {
                 blockRepository.getBlock(r.blockId).ifPresent(b -> r.content = b.body());
             }

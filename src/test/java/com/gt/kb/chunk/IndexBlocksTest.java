@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IndexBlocksTest {
@@ -92,6 +93,66 @@ class IndexBlocksTest {
         }
         // 小标题不能因为面包屑改挂知识块而从索引文本里消失
         assertTrue(pieces.stream().anyMatch(p -> IndexTextBuilder.build(p).contains("步骤")));
+    }
+
+    // ==================== 敏感块排除 ====================
+
+    private static final String HOST = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n";
+    private static final String SECRET_TAIL = "\n\n# 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
+
+    @Test
+    @DisplayName("标了敏感的知识块一个索引文档都不留，同篇别的块照常")
+    void secretBlockLeavesNoIndexDoc() {
+        List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql", HOST + SECRET_TAIL));
+
+        assertTrue(blocks.stream().noneMatch(b -> b.id().startsWith("ku_bbbb3333")), blocks.toString());
+        assertTrue(blocks.stream().noneMatch(b -> "ku_bbbb3333".equals(b.parentBlockId())), blocks.toString());
+        assertTrue(blocks.stream().anyMatch(b -> "ku_aaaa2222".equals(b.id())
+                        || "ku_aaaa2222".equals(b.parentBlockId())), "同篇其它块不该被牵连: " + blocks);
+        // 笔记名文档代表整篇，它一直都在，敏感内容由 withoutSecrets 在回源那一层剔
+        assertEquals(1, blocks.stream().filter(IndexBlocks::isNoteDoc).count());
+    }
+
+    @Test
+    @DisplayName("短敏感块被并进邻居时，邻居一起退出索引，正文不漏一个字")
+    void mergedShortSecretBlockTakesHostWithIt() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
+                + "\n\n## 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
+
+        // 基线：没标记时这段确实进了索引，说明下面那条断言不是空转
+        String plain = body.replace(" sensitivity=secret", "");
+        assertTrue(IndexBlocks.of(note("mysql", plain)).stream()
+                .anyMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "未标记时该能索引到");
+
+        assertTrue(IndexBlocks.of(note("mysql", body)).stream()
+                .noneMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "敏感段漏进索引了");
+    }
+
+    @Test
+    @DisplayName("withoutSecrets 只剔敏感段，其余正文原样留给模型")
+    void withoutSecretsStripsMarkedRangesOnly() {
+        String body = HOST + SECRET_TAIL;
+        List<KnowledgeBlock> knowledge = new DefaultChunker()
+                .chunk("mysql", "MySQL 运维", body, ChunkProfile.forNote(null, null));
+
+        String stripped = IndexBlocks.withoutSecrets(body, knowledge);
+        assertFalse(stripped.contains("hunter7"), stripped);
+        assertFalse(stripped.contains("ku:bbbb3333"), stripped);
+        assertTrue(stripped.contains("先装包。"), stripped);
+
+        // 一个标记都没有时不许动正文一个字
+        assertEquals(HOST, IndexBlocks.withoutSecrets(HOST, knowledge));
+    }
+
+    @Test
+    @DisplayName("块列表盖不住 ID 行时，至少把那一行剔掉")
+    void orphanSecretIdLineIsStillDropped() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n\n"
+                + "<!-- ku:bbbb3333 sensitivity=secret -->\n口令是 hunter7。\n";
+
+        String stripped = IndexBlocks.withoutSecrets(body, List.of());
+        assertFalse(stripped.contains("ku:bbbb3333"), stripped);
+        assertTrue(stripped.contains("先装包。"), stripped);
     }
 
     @Test

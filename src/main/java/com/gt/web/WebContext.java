@@ -9,6 +9,7 @@ import com.gt.kb.KbDirectory;
 import com.gt.kb.Taxonomy;
 import com.gt.kb.TaxonomyGuesser;
 import com.gt.kb.id.BlockIdAssigner;
+import com.gt.kb.id.BlockSensitivity;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockLocation;
@@ -270,10 +271,46 @@ public final class WebContext implements AutoCloseable {
         KnowledgeBlock block = service.blockRepository().getBlock(blockId)
                 .orElseThrow(() -> new WebException(404, "知识块不存在: " + blockId));
         BlockLocation loc = service.blockRepository().locate(block.parentBlockId()).orElse(null);
+        NoteDto note = service.loadByKey(block.noteKey());
+        String body = note == null || note.bodyMd == null ? "" : note.bodyMd;
         return new BlockDetail(block.id(), block.noteKey(), block.title(), block.level(), block.path(),
                 block.body(), block.startLine(), block.endLine(), block.meta().status(),
                 loc == null ? null : baseDir.relativize(loc.file()).toString().replace('\\', '/'),
-                loc == null ? 0 : loc.startLine(), loc == null ? 0 : loc.endLine());
+                loc == null ? 0 : loc.startLine(), loc == null ? 0 : loc.endLine(),
+                BlockSensitivity.isSecret(body, blockId));
+    }
+
+    /**
+     * 标记或取消标记一个知识块「敏感：不进检索，也不进 AI 可见范围」。
+     *
+     * 标记写在正文的块 ID 注释行上，所以这就是一次普通保存：同一条落盘与差量索引路径，
+     * {@code IndexBlocks.of} 自然把那个块从索引里去掉，不需要额外的清理步骤。
+     */
+    public BlockDetail setBlockSensitivity(String blockId, boolean secret) {
+        synchronized (writeLock) {
+            KnowledgeBlock block = service.blockRepository().getBlock(blockId)
+                    .orElseThrow(() -> new WebException(404, "知识块不存在: " + blockId));
+            NoteDto note = service.loadByKey(block.noteKey());
+            if (note == null) {
+                throw new WebException(404, "笔记不存在: " + block.noteKey());
+            }
+            if (note.encrypted) {
+                throw new WebException(423, "私密笔记的正文在服务端只是密文，改不了块 ID 行；它整篇都不建索引，本来就搜不到");
+            }
+            String body = note.bodyMd == null ? "" : note.bodyMd;
+            if (!BlockSensitivity.hasIdLine(body, blockId)) {
+                throw new WebException(409, "这个块还没有块 ID 行，先保存一次笔记补齐后再标记");
+            }
+            note.bodyMd = BlockSensitivity.apply(body, blockId, secret);
+            if (note.bodyMd.equals(body)) {
+                return block(blockId);
+            }
+            note.updatedAt = System.currentTimeMillis();
+            service.save(note);
+            indexer.indexNote(note);
+            events.publish("notes", Map.of("reason", "saved", "key", note.key, "version", note.version));
+            return block(blockId);
+        }
     }
 
     // ==================== 目录与分类 ====================

@@ -79,6 +79,8 @@ export interface BlockDetail {
   file: string | null
   fileStartLine: number
   fileEndLine: number
+  /** 标了敏感：三路检索都搜不到这个块，AI 档位的正文里也会剔掉它。 */
+  secret: boolean
 }
 
 export interface Suggestion {

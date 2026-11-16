@@ -128,6 +128,8 @@ export const api = {
   assetUrl: (key: string, name: string) => `/api/notes/${enc(key)}/assets/${enc(name)}`,
 
   block: (blockId: string) => request<BlockDetail>(`/api/blocks/${enc(blockId)}`),
+  setBlockSensitivity: (blockId: string, secret: boolean) =>
+    request<BlockDetail>(`/api/blocks/${enc(blockId)}/sensitivity?secret=${secret}`, { method: 'POST' }),
   tree: () => request<TreeSnapshot>('/api/tree'),
   taxonomy: () => request<Taxonomy>('/api/taxonomy'),
 

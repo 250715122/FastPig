@@ -19,6 +19,7 @@ export default function BlockDialog() {
   const setBlockDetail = useStore((s) => s.setBlockDetail)
   const requestJump = useStore((s) => s.requestJump)
   const openNote = useStore((s) => s.openNote)
+  const toggleBlockSecret = useStore((s) => s.toggleBlockSecret)
   const setViewMode = useStore((s) => s.setViewMode)
   const toast = useStore((s) => s.toast)
 
@@ -89,6 +90,12 @@ export default function BlockDialog() {
             <Icon name={status.icon} size={11} />
             {status.label}
           </span>
+          {block.secret ? (
+            <span className="badge private">
+              <Icon name="shield" size={11} />
+              不进检索
+            </span>
+          ) : null}
           <span className="spacer" />
           <button className="icon-btn" onClick={close} aria-label="关闭">
             <Icon name="x" size={16} />
@@ -186,6 +193,16 @@ export default function BlockDialog() {
               <dd>{block.file ?? '—'}</dd>
             </dl>
 
+            {block.secret ? (
+              <div className="callout info">
+                <Icon name="shield" size={15} />
+                <div>
+                  这个块已退出检索：精确、关键词、语义三路都搜不到它，AI 档位拿到的正文里也会剔掉这一段。
+                  标记写在这段的块 ID 行上，跟着笔记文件一起同步，另一端的索引重建后同样生效。
+                </div>
+              </div>
+            ) : null}
+
             {block.status === 'deprecated' ? (
               <div className="callout warn">
                 <Icon name="alert" size={15} />
@@ -200,6 +217,20 @@ export default function BlockDialog() {
             <Icon name={copied === 'body' ? 'check' : 'copy'} size={13} />
             {copied === 'body' ? '已复制正文' : '复制正文'}
           </button>
+          {note?.encrypted ? null : (
+            <button
+              className="btn ghost sm"
+              onClick={() => void toggleBlockSecret(block.blockId)}
+              title={
+                block.secret
+                  ? '取消标记，这个块重新进检索'
+                  : '标记为敏感：三路检索搜不到这个块，AI 档位的正文里也会剔掉它'
+              }
+            >
+              <Icon name="shield" size={13} />
+              {block.secret ? '恢复进检索' : '标记为不进检索'}
+            </button>
+          )}
           <span className="spacer" />
           <button className="btn ghost" onClick={close}>
             关闭

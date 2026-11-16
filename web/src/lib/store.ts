@@ -242,6 +242,7 @@ interface State {
   loadDeleted: () => Promise<void>
   loadBlocks: (key: string) => Promise<void>
   openBlock: (blockId: string) => Promise<void>
+  toggleBlockSecret: (blockId: string) => Promise<void>
   requestJump: (line: number, ch?: number, selectTo?: number) => void
 
   unlock: (key: string, password: string, useMaster: boolean) => Promise<void>
@@ -762,6 +763,34 @@ export const useStore = create<State>((set, get) => ({
       get().requestJump(b.startLine + 1, 0, b.endLine + 1)
     } catch (e) {
       get().toast({ kind: 'error', text: '打开知识块失败', detail: errText(e) })
+    }
+  },
+
+  async toggleBlockSecret(blockId) {
+    const cur = get().blockDetail
+    if (!cur || cur.blockId !== blockId) return
+    // 标记写在正文的块 ID 行上：编辑器里那份未保存的旧正文一旦落盘，就把刚写的标记盖掉了
+    if (get().dirty && get().currentKey === cur.noteKey) {
+      get().toast({
+        kind: 'warn',
+        text: '先保存这篇笔记',
+        detail: '标记是写在正文的块 ID 行里的，编辑器里还有未保存的修改时点标记，保存会把标记一起丢掉。',
+      })
+      return
+    }
+    try {
+      const next = await api.setBlockSensitivity(blockId, !cur.secret)
+      set({ blockDetail: next })
+      if (get().currentKey === next.noteKey) void get().openNote(next.noteKey)
+      get().toast({
+        kind: next.secret ? 'success' : 'info',
+        text: next.secret ? '这个块已退出检索' : '这个块已回到检索',
+        detail: next.secret
+          ? '精确、关键词、语义三路都搜不到它，AI 档位给的正文里也会剔掉；下次搜索起生效。'
+          : '索引已重新写入这个块，下次搜索就能召回它。',
+      })
+    } catch (e) {
+      get().toast({ kind: 'error', text: '标记失败', detail: errText(e) })
     }
   },
 

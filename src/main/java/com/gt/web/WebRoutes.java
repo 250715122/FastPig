@@ -116,6 +116,9 @@ public final class WebRoutes {
 
         // ===== 块 / 目录 / 分类 =====
         router.get("/api/blocks/{blockId}", (ex, p) -> WebHttp.json(ex, 200, ctx.block(p.get("blockId"))));
+        router.post("/api/blocks/{blockId}/sensitivity", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.setBlockSensitivity(p.get("blockId"),
+                        !"false".equalsIgnoreCase(WebHttp.param(ex, "secret", "true")))));
         router.get("/api/tree", (ex, p) -> WebHttp.json(ex, 200, ctx.tree()));
         router.get("/api/taxonomy", (ex, p) -> WebHttp.json(ex, 200, ctx.taxonomyDto()));
 

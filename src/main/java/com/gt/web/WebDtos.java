@@ -85,9 +85,11 @@ public final class WebDtos {
     public record SaveOutcome(NoteDetail note, BlockIdAssigner.Result ids, boolean created) {
     }
 
+    /** {@code secret} 为真表示这个块标了敏感：三路检索都搜不到它，也不会进 AI 档位的正文。 */
     public record BlockDetail(String blockId, String noteKey, String title, int level,
                               List<String> path, String body, int startLine, int endLine,
-                              String status, String file, int fileStartLine, int fileEndLine) {
+                              String status, String file, int fileStartLine, int fileEndLine,
+                              boolean secret) {
     }
 
     public record Suggestion(String key, String desc, String domain, String topic,

@@ -64,6 +64,8 @@ export function localBlockDetail(b: BlockSummary, all: BlockSummary[], detail: N
     startLine: b.startLine,
     endLine: b.endLine,
     status: null,
+    // 私密笔记整篇都不建索引，块级敏感标记在这种笔记上没有对象，本地切分也就没有它可读
+    secret: false,
     file: `notes/${b.noteKey}/note.md`,
     fileStartLine: b.startLine + 2,
     fileEndLine: b.endLine + 2,

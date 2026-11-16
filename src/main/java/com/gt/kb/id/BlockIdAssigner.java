@@ -170,8 +170,10 @@ public final class BlockIdAssigner {
      *
      * 必须逐行记住行尾符再原样拼回：真实笔记里存在混用 CRLF/LF、甚至夹着孤立 CR 的情况，
      * 统一用一种行尾符重新拼接会悄悄改掉正文，迁移自检会因此整篇拒绝落盘。
+     * 对包内可见是为了让 {@link BlockSensitivity} 改 ID 行时共用这套口径，
+     * 而不是再写一份行尾符处理。
      */
-    private static final class Lines {
+    static final class Lines {
         final List<String> text = new ArrayList<>();
         final List<String> sep = new ArrayList<>();
         String eol = "\n";
