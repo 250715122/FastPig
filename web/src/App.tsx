@@ -7,6 +7,7 @@ import NoteList from './components/NoteList'
 import MainPane from './components/MainPane'
 import SidePane from './components/SidePane'
 import StatusBar from './components/StatusBar'
+import IndexNotice from './components/IndexNotice'
 import Toasts from './components/Toasts'
 import CommandPalette from './components/CommandPalette'
 import NoteDrawer from './components/NoteDrawer'
@@ -280,6 +281,7 @@ export default function App() {
           <MainPane />
           <SidePane />
         </div>
+        <IndexNotice />
         <StatusBar />
         {mobile && (showList || showSide) ? (
           <div

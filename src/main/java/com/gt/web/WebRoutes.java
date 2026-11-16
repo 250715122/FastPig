@@ -144,9 +144,18 @@ public final class WebRoutes {
         router.post("/api/sync/pull", (ex, p) -> WebHttp.json(ex, 200, ctx.syncPull()));
 
         router.get("/api/index/status", (ex, p) -> WebHttp.json(ex, 200, ctx.indexer().status()));
+        router.post("/api/index/reconnect", (ex, p) -> {
+            boolean ok = ctx.indexer().reconnect();
+            WebHttp.json(ex, 200, new OkResponse(ok,
+                    ok ? "索引已接上，混合检索恢复" : "还是没接上：" + ctx.indexer().status().get("message")));
+        });
         router.post("/api/index/rebuild", (ex, p) -> {
-            ctx.indexer().rebuild(ctx.noteService().getFileStorage().getNotesDir());
-            WebHttp.json(ex, 202, new OkResponse(true, "已开始重建索引"));
+            boolean started = ctx.indexer().rebuild(ctx.noteService().getFileStorage().getNotesDir());
+            Map<String, Object> st = ctx.indexer().status();
+            String why = started ? "已开始重建索引"
+                    : Boolean.TRUE.equals(st.get("rebuilding")) ? "已有一次重建在跑，等它结束"
+                    : "没能开始重建：" + st.get("message");
+            WebHttp.json(ex, 202, new OkResponse(started, why));
         });
 
         router.get("/api/system", (ex, p) -> WebHttp.json(ex, 200, ctx.system()));

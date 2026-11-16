@@ -72,6 +72,7 @@ public final class WebMain {
         System.out.println("  FastPig Web  →  http://" + host + ":" + port);
         System.out.println("  数据目录     →  " + baseDir);
         System.out.println("  前端资源     →  " + (statics.fromDisk() ? "web-dist/（磁盘热读）" : "jar 内 /web/"));
+        System.out.println("  混合检索     →  正在后台初始化，落到结论时本窗口会再打印一行 [Web] 混合检索…");
         if (ctx.auth().setupRequired()) {
             System.out.println("  首次使用     →  在本机浏览器打开上面地址设置登录口令（仅回环地址可设置）");
         }

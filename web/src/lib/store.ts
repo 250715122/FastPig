@@ -289,6 +289,7 @@ interface State {
   guess: () => Promise<void>
   uploadAsset: (file: File) => Promise<string | null>
   doSync: (dir: 'upload' | 'pull') => Promise<void>
+  reconnectIndex: () => Promise<void>
   rebuildIndex: () => Promise<void>
   updateConfig: (changes: Record<string, string>) => Promise<string[]>
 }
@@ -1234,10 +1235,31 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  async reconnectIndex() {
+    try {
+      const out = await api.reconnectIndex()
+      get().toast({
+        kind: out.ok ? 'success' : 'warn',
+        text: out.ok ? '检索已接上' : '检索仍未接上',
+        detail: out.message ?? ''
+      })
+      await get().refreshConfig()
+    } catch (e) {
+      get().toast({ kind: 'error', text: '接入检索索引失败', detail: errText(e) })
+    }
+  },
+
   async rebuildIndex() {
     try {
-      await api.rebuildIndex()
-      get().toast({ kind: 'info', text: '已开始重建索引', detail: '进度会在状态栏实时显示。' })
+      const out = await api.rebuildIndex()
+      // 抢不到索引写锁时后端不会开始重建，这里要把后端的原话透出来，
+      // 否则提示「已开始」而进度永远不动，使用者会以为卡住了。
+      get().toast({
+        kind: out.ok ? 'info' : 'warn',
+        text: out.ok ? '已开始重建索引' : '重建没开始',
+        detail: out.message ?? (out.ok ? '进度会在状态栏实时显示。' : '状态栏与顶部提示条会显示索引当前状态。')
+      })
+      await get().refreshConfig()
     } catch (e) {
       get().toast({ kind: 'error', text: '重建索引失败', detail: errText(e) })
     }

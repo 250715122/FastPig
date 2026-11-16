@@ -17,6 +17,7 @@ export default function StatusBar() {
   const setSyncOpen = useStore((s) => s.setSyncOpen)
   const setSettings = useStore((s) => s.setSettings)
   const rebuildIndex = useStore((s) => s.rebuildIndex)
+  const reconnectIndex = useStore((s) => s.reconnectIndex)
   const [, tick] = useState(0)
 
   // 相对时间与运行时长要自己走字
@@ -74,11 +75,11 @@ export default function StatusBar() {
       ) : (
         <button
           className="status-pill bad"
-          title={indexStatus?.message ?? '索引不可用'}
-          onClick={() => void rebuildIndex()}
+          title={(indexStatus?.message ?? '索引不可用') + '（点击重试接入）'}
+          onClick={() => void reconnectIndex()}
         >
           <Icon name="alert" size={11} />
-          索引未就绪
+          检索未接入
         </button>
       )}
 

@@ -130,7 +130,12 @@ public class VectorSearchManager {
                 logger.error("searchService.isAvailable() = {}", searchService.isAvailable());
                 logger.error("errorMessage = {}", searchService.getErrorMessage());
             }
-            UnifiedNoteAppFrame.updateStartupStatus("向量服务初始化失败");
+            // 抢锁失败是最常见的一种：网页端先起来了。说清楚原因，否则桌面端只会看到
+            // 「初始化失败」；三路检索共用这份索引，拿不到锁就一起搜不出结果。
+            UnifiedNoteAppFrame.updateStartupStatus(
+                    searchService != null && searchService.isLockContended()
+                            ? "混合检索不可用：索引写锁被另一个进程占用（网页端在跑？）"
+                            : "向量服务初始化失败");
         }
     }
     

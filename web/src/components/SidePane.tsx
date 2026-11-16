@@ -546,7 +546,7 @@ function SearchPanel() {
   const runSearch = useStore((s) => s.runSearch)
   const setSearchFilter = useStore((s) => s.setSearchFilter)
   const clearSearch = useStore((s) => s.clearSearch)
-  const rebuildIndex = useStore((s) => s.rebuildIndex)
+  const reconnectIndex = useStore((s) => s.reconnectIndex)
   const [showFilters, setShowFilters] = useState(false)
   const [local, setLocal] = useState(query)
   const timer = useRef<number | null>(null)
@@ -761,10 +761,10 @@ function SearchPanel() {
             <div className="callout warn">
               <Icon name="alert" size={15} />
               <div>
-                <b>语义通道不可用</b>
-                <div>{result.message ?? '向量索引尚未就绪，当前只走精确与关键词通道。'}</div>
-                <button className="btn sm" style={{ marginTop: 8 }} onClick={() => void rebuildIndex()}>
-                  <Icon name="refresh" size={12} /> 重建索引
+                <b>检索索引不可用</b>
+                <div>{result.message ?? '索引尚未就绪，混合检索搜不出结果。'}</div>
+                <button className="btn sm" style={{ marginTop: 8 }} onClick={() => void reconnectIndex()}>
+                  <Icon name="refresh" size={12} /> 重试接入
                 </button>
               </div>
             </div>

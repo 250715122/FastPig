@@ -31,6 +31,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -119,8 +120,44 @@ class LuceneVectorSearchServiceTest {
         }
     }
 
-    // ==================== 写入与差量 ====================
+    // ==================== 双端并发抢写锁 ====================
 
+    @Test
+    @DisplayName("索引目录被另一个进程占着时认得出抢锁失败，原因说人话")
+    void contendedWriteLockIsNamed() {
+        // 桌面端和网页端指向同一个 vector_index，Lucene 只让一个开 IndexWriter。
+        // 晚起的那个必须知道自己是「没锁」而不是「索引空」，否则使用者只会觉得搜索变笨了。
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        later.initialize(indexDir);
+        try {
+            assertFalse(later.isAvailable());
+            assertTrue(later.isLockContended(), later.getErrorMessage());
+            assertTrue(later.getErrorMessage().contains("写锁"), later.getErrorMessage());
+        } finally {
+            later.close();
+        }
+    }
+
+    @Test
+    @DisplayName("对端释放写锁后重试初始化即可接上，不必重启进程")
+    void retryInitializeAfterPeerReleases() {
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        later.initialize(indexDir);
+        assertFalse(later.isAvailable());
+        assertTrue(later.isLockContended(), later.getErrorMessage());
+
+        svc.close();
+        later.initialize(indexDir);
+        try {
+            assertTrue(later.isAvailable(), later.getErrorMessage());
+            assertFalse(later.isLockContended());
+            assertNull(later.getErrorMessage());
+        } finally {
+            later.close();
+        }
+    }
+
+    // ==================== 写入与差量 ====================
     @Test
     @DisplayName("一篇笔记落成笔记名文档 + 各索引块，doc_id 就是块 ID")
     void writesNoteDocAndBlocks() {

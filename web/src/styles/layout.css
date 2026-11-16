@@ -7,7 +7,8 @@
   z-index: var(--z-base);
   height: 100%;
   display: grid;
-  grid-template-rows: var(--topbar-h) minmax(0, 1fr) var(--statusbar-h);
+  /* 第三行是语义通道提示条，平时没有内容高度为 0，出现时把编辑区顶掉一点 */
+  grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto var(--statusbar-h);
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -460,6 +461,9 @@
 
 /* ===== 状态栏 ===== */
 .statusbar {
+  /* 第 3 行留给语义通道提示条（没有它时高度自动为 0），状态栏固定坐第 4 行，
+     否则提示条缺席时状态栏会掉进 auto 行、丢掉 34px 的既定高度 */
+  grid-row: 4;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -623,7 +627,7 @@
 
 @media (max-width: 900px) {
   .app {
-    grid-template-rows: 52px minmax(0, 1fr) 30px;
+    grid-template-rows: 52px minmax(0, 1fr) auto 30px;
   }
 
   .workspace,

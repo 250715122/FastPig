@@ -79,12 +79,14 @@ public final class WebIndexer implements AutoCloseable {
             state = "disabled";
             message = "vector.provider=" + provider + "，语义检索未启用";
             publishStatus();
+            announce();
             return;
         }
         if (!ModelManager.isModelDownloaded()) {
             state = "model-missing";
-            message = "模型未下载，语义检索不可用（精确与关键词通道仍可用）";
+            message = "模型未下载，混合检索不可用（三路都要先打开这份索引）；在桌面端下载模型后重启本服务";
             publishStatus();
+            announce();
             return;
         }
         state = "loading";
@@ -97,6 +99,7 @@ public final class WebIndexer implements AutoCloseable {
             state = "error";
             message = service == null ? "Lucene 服务未创建" : service.getErrorMessage();
             publishStatus();
+            announce();
             return;
         }
         service.setBlockRepository(blockRepository);
@@ -107,18 +110,87 @@ public final class WebIndexer implements AutoCloseable {
             state = "ready";
             message = "索引就绪";
             publishStatus();
+            announce();
         }
     }
 
-    /** 全量重建。与桌面同一套切分与索引文本，只是进度改走 SSE。 */
-    public void rebuild(Path notesDir) {
-        if (service == null || !service.isAvailable()) {
-            message = "检索服务不可用，无法重建";
-            publishStatus();
-            return;
+    /**
+     * 把混合检索三路的结论打到控制台。
+     *
+     * 网页端是从命令行起来的，抢锁失败在日志里只是一行 ERROR，跑起来的人不知道自己
+     * 这一端三路都搜不出东西。这里给一句明确的话，与页面底部状态栏同一口径。
+     */
+    private void announce() {
+        String line;
+        if (available()) {
+            line = "混合检索可用（精确/关键词/语义三路，" + service.getIndexedCount() + " 条索引）";
+        } else if (service != null && service.isLockContended()) {
+            line = "混合检索不可用：vector_index 写锁被另一个进程占用，通常是桌面端 FastPig 还在跑。"
+                    + "三路共用这一份索引，锁拿不到就一起失效，笔记列表与顶栏 key 联想不受影响；"
+                    + "退出对端后点页面上的「重试接入」即可接上，不必重启本服务。";
+        } else {
+            line = "混合检索不可用：" + message;
         }
+        logger.info("[Web] {}", line);
+        System.out.println("  [Web] " + line);
+    }
+
+    /**
+     * 接上/重建之前确认语义服务真的起来了。
+     *
+     * 之前只是抢锁失败时再试一次：桌面端很可能已经退出了，不重试的话用户只能重启
+     * 网页端进程才能接上语义通道。重试成功要把块仓库重新注入，否则 AI 档位取不到整块正文。
+     */
+    private boolean ensureAvailable() {
+        if (service == null) {
+            message = "Lucene 检索服务未创建（vector.provider 不是 lucene？）";
+            publishStatus();
+            announce();
+            return false;
+        }
+        if (service.isAvailable()) {
+            return true;
+        }
+        if (service.isLockContended()) {
+            service.initialize();
+            if (service.isAvailable()) {
+                service.setBlockRepository(blockRepository);
+                state = "ready";
+                message = "索引就绪";
+                publishStatus();
+                announce();
+                return true;
+            }
+        }
+        state = "error";
+        message = service.getErrorMessage();
+        publishStatus();
+        announce();
+        return false;
+    }
+
+    /**
+     * 重新尝试接入语义通道：只重开索引，不动索引内容。
+     *
+     * 抢锁失败时点「重试」该走这里。全量重建会把几千个块重新 embed 一遍，
+     * 而盘上的索引本来就是好的，缺的只是这一进程的写锁。
+     */
+    public boolean reconnect() {
+        return ensureAvailable();
+    }
+
+    /**
+     * 全量重建。与桌面同一套切分与索引文本，只是进度改走 SSE。
+     *
+     * @return 是否真的排上了重建；{@code false} 表示已有一次在跑，或语义服务起不来
+     */
+    public boolean rebuild(Path notesDir) {
         if (!rebuilding.compareAndSet(false, true)) {
-            return;
+            return false;
+        }
+        if (!ensureAvailable()) {
+            rebuilding.set(false);
+            return false;
         }
         worker.submit(() -> {
             try {
@@ -161,6 +233,7 @@ public final class WebIndexer implements AutoCloseable {
                 state = "ready";
                 message = "索引就绪";
                 logger.info("[Web] 全量索引完成，共 {} 条", service.getIndexedCount());
+                announce();
             } catch (Exception e) {
                 state = "error";
                 message = "重建失败: " + e.getMessage();
@@ -170,6 +243,7 @@ public final class WebIndexer implements AutoCloseable {
                 publishStatus();
             }
         });
+        return true;
     }
 
     /** 保存后差量索引；私密与已删除笔记由 IndexBlocks.of 返回空列表自然排除。 */
@@ -223,6 +297,7 @@ public final class WebIndexer implements AutoCloseable {
         out.put("state", state);
         out.put("message", message);
         out.put("available", available());
+        out.put("lockContended", service != null && service.isLockContended());
         out.put("indexedCount", service == null ? 0 : service.getIndexedCount());
         out.put("schemaOutdated", service != null && service.isSchemaOutdated());
         out.put("rebuilding", rebuilding.get());

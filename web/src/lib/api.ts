@@ -153,6 +153,7 @@ export const api = {
   syncPull: () => request<SyncOutcome>('/api/sync/pull', { method: 'POST' }),
 
   indexStatus: () => request<import('./types').IndexStatus>('/api/index/status'),
-  rebuildIndex: () => request<{ ok: boolean }>('/api/index/rebuild', { method: 'POST' }),
+  reconnectIndex: () => request<{ ok: boolean; message?: string }>('/api/index/reconnect', { method: 'POST' }),
+  rebuildIndex: () => request<{ ok: boolean; message?: string }>('/api/index/rebuild', { method: 'POST' }),
   system: () => request<SystemInfo>('/api/system'),
 }

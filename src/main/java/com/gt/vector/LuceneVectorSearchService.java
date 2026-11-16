@@ -113,8 +113,11 @@ public class LuceneVectorSearchService implements VectorSearchService {
     private BlockRepository blockRepository;
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-    private boolean available = false;
-    private String errorMessage;
+    // 初始化在后台线程，状态由 HTTP/EDT 线程读，必须 volatile
+    private volatile boolean available = false;
+    private volatile String errorMessage;
+    /** 初始化失败的原因是不是「写锁被别的进程占着」，决定提示措辞与能否重试。 */
+    private volatile boolean lockContended;
 
     public LuceneVectorSearchService() {
         this(EmbeddingService.getInstance());
@@ -165,6 +168,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
             refreshReader();
 
             available = true;
+            lockContended = false;
+            errorMessage = null;
             logger.info("索引初始化完成，索引目录: {}", indexPath);
             logger.info("当前索引数量: {}", getIndexedCount());
             if (schemaOutdated) {
@@ -172,9 +177,42 @@ public class LuceneVectorSearchService implements VectorSearchService {
             }
 
         } catch (Exception e) {
-            errorMessage = "索引初始化失败: " + e.getMessage();
+            lockContended = isLockFailure(e);
+            errorMessage = lockContended ? lockContendedMessage() : "索引初始化失败: " + e.getMessage();
+            // 失败时可能已经打开了 Directory（甚至半开的 Writer），不释放的话
+            // 重试初始化会再多一个句柄，Windows 上还会把目录锁住让对端更难抢到锁。
+            close();
             logger.error(errorMessage, e);
         }
+    }
+
+    /**
+     * 初始化失败是不是因为索引写锁被另一个进程占用。
+     *
+     * 桌面端和网页端各自开一个 IndexWriter 指向同一个 vector_index，Lucene 的
+     * NativeFSLockFactory 只让其中一个成功 —— 谁晚起谁拿不到，且不会报错到界面，
+     * 只是这一端的混合检索整体失效（三路共用这份索引）。所以要把这个原因单独认出来告诉使用者。
+     */
+    public boolean isLockContended() {
+        return lockContended;
+    }
+
+    private static boolean isLockFailure(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof LockObtainFailedException) {
+                return true;
+            }
+            String msg = t.getMessage();
+            if (msg != null && msg.contains("Lock held by another program")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String lockContendedMessage() {
+        return "索引目录 " + indexPath + " 的写锁被另一个进程占用（通常是桌面端 FastPig 同时在运行）。"
+                + "精确、关键词、语义三路都读这一份索引，索引打不开就三路一起失效；退出对端后点「重试接入」即可接上。";
     }
     
     /**

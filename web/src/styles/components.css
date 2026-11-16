@@ -881,6 +881,34 @@ button.chip.on {
   color: var(--text);
 }
 
+/* 语义通道未接入的常驻提示条（贴在状态栏上方） */
+.index-notice {
+  flex: none;
+  flex-wrap: wrap;
+  margin: 0 10px 8px;
+  align-items: center;
+  border-left: 3px solid var(--amber);
+}
+
+.index-notice-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.index-notice-main > div {
+  color: var(--muted);
+}
+
+/* 窄屏下 .rail 是悬浮在状态栏上方的固定条（bottom 30 + height 54），提示条要让出这条带 */
+@media (max-width: 900px) {
+  .index-notice {
+    margin: 0 6px 62px;
+  }
+}
+
 /* ===== 抽屉 ===== */
 .drawer {
   position: fixed;

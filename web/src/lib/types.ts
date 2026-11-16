@@ -187,6 +187,8 @@ export interface IndexStatus {
   state: string
   message: string
   available: boolean
+  /** 起不来的原因是 vector_index 写锁被另一个进程（通常是桌面端）占用。 */
+  lockContended?: boolean
   indexedCount: number
   schemaOutdated: boolean
   rebuilding: boolean
