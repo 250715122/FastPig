@@ -61,6 +61,8 @@ public class NoteRepositoryTest {
         repo.save(gone);
 
         assertEquals(List.of("live"), repo.findAllKeys());
+        // 孤立判定要用含已删除的集合，否则回收站笔记的正文文件会被当孤立文件删掉
+        assertTrue(repo.findAllKeysIncludingDeleted().containsAll(Arrays.asList("live", "gone")));
     }
 
     @Test

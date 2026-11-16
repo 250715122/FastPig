@@ -543,10 +543,12 @@ public class NoteService implements AutoCloseable {
         int deletedCount = 0;
         
         try {
-            // 获取数据库中所有笔记的 key。必须用 findAllKeys：
-            // findAllCommandsAndDescriptions 为生成 all 聚合而过滤掉 all 本身，
-            // 用它会把 all 每次都判成孤立笔记删掉，再被云同步下载回旧版本。
-            Set<String> dbKeys = new HashSet<>(repository.findAllKeys());
+            // 获取数据库中所有笔记的 key，含回收站里软删除的那些。必须用
+            // findAllKeysIncludingDeleted：正文只存在文件里，用未删除集合判定会把回收站
+            // 笔记的本地文件当孤立文件删掉，之后恢复只能得到一篇空正文笔记。
+            // findAllCommandsAndDescriptions 又为了生成 all 聚合过滤掉 all 本身，
+            // 拿它判定会把 all 每次误删再等云同步拉回旧版本。
+            Set<String> dbKeys = new HashSet<>(repository.findAllKeysIncludingDeleted());
             
             logger.info("[NoteService] 数据库中有 {} 个笔记", dbKeys.size());
             

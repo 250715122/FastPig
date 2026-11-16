@@ -367,12 +367,27 @@ public class NoteRepository {
     /**
      * 所有未删除笔记的 key，含保留键（如 all）。
      *
-     * 清理孤立笔记必须用这个：{@link #findAllCommandsAndDescriptions()} 为了生成 all 聚合
-     * 而在 SQL 里过滤掉 all 本身，拿它当「数据库里有哪些笔记」会把 all 误判成孤立笔记删掉。
+     * {@link #findAllKeysIncludingDeleted()} 的区别是不看回收站：清理孤立笔记必须用后者，
+     * 用这个会把软删除笔记的本地文件当孤立文件删掉。
+     * 这里保留 deleted=0 过滤是给列表类调用方的：{@link #findAllCommandsAndDescriptions()}
+     * 为了生成 all 聚合而在 SQL 里过滤掉 all 本身，拿它当「数据库里有哪些笔记」会误删 all。
      * 只取 key，不加载正文。
      */
     public List<String> findAllKeys() {
-        String sql = "SELECT key FROM snippets WHERE deleted=0 AND key IS NOT NULL";
+        return queryKeys("SELECT key FROM snippets WHERE deleted=0 AND key IS NOT NULL");
+    }
+
+    /**
+     * 所有笔记的 key，含回收站里 deleted=1 的那些。
+     *
+     * 软删除只改库里的标记，正文仍留在 notes/&lt;key&gt;/note.md（索引表不存正文），
+     * 所以「文件是否孤立」只能按含已删除的完整键集合判定，否则恢复功能会拿到一篇空正文笔记。
+     */
+    public List<String> findAllKeysIncludingDeleted() {
+        return queryKeys("SELECT key FROM snippets WHERE key IS NOT NULL");
+    }
+
+    private List<String> queryKeys(String sql) {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ResultSet rs = ps.executeQuery();

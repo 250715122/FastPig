@@ -66,6 +66,27 @@ public class NoteServiceOrphanCleanupTest {
     }
 
     @Test
+    public void keepsTrashedNoteFilesSoRestoreStillHasBody() throws Exception {
+        NoteRepository repo = new NoteRepository(tempDir.resolve("fastpig3.db").toString());
+        NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
+        service = new NoteService(repo, storage);
+        NoteDto trashed = note("oldlog");
+        service.save(trashed);
+        service.save(note("mysql"));
+        service.delete(trashed.id);
+
+        Path notesDir = storage.getNotesDir();
+        assertEquals(0, service.cleanupOrphanedNotes(), "软删除的笔记不是孤立笔记");
+        assertTrue(Files.exists(notesDir.resolve("oldlog")), "回收站笔记的正文文件必须留着");
+        assertTrue(Files.exists(notesDir.resolve("mysql")));
+
+        service.restore("oldlog");
+        NoteDto back = service.loadByKey("oldlog");
+        // 保存路径会往标题后插块 ID 注释，所以只验正文还在，不逐字节比对
+        assertTrue(back.bodyMd.contains("正文"), "恢复后正文还在，不是空壳");
+    }
+
+    @Test
     public void keepsInternalKnowledgeDirs() throws Exception {
         NoteRepository repo = new NoteRepository(tempDir.resolve("fastpig2.db").toString());
         NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
