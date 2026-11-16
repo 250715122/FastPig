@@ -79,6 +79,11 @@ REM 但笔记、模型、数据库、向量索引都在里面，删掉就得重�
 REM 重新拉全部笔记、并全量重建向量索引。先把它们移出去，打包完再移回。
 REM 用 move 而不是 copy：同盘 move 是重命名，保留文件修改时间。
 REM 一旦 mtime 变了，shouldUpload 会认为所有笔记都被改过并整批上传。
+REM
+REM web-dist 和 config.properties 也必须一起保全，这两个不是可重建的缓存：
+REM 前端产物既没进 jar 也没有别的落点（WebStatic 只认 <安装目录>\web-dist），
+REM 删了网页端就整站 404；config.properties 里是网页端登录口令散列和坚果云配置，
+REM 而 [5/5] 那步会把仓库根的 config.properties 拷进来，等于把线上配置抹掉。
 set "KEEP=_data_keep"
 if exist "%KEEP%" rmdir /s /q "%KEEP%"
 mkdir "%KEEP%"
@@ -90,6 +95,8 @@ if exist FastPig (
     if exist FastPig\fastpig.db   move FastPig\fastpig.db   "%KEEP%\fastpig.db"   >nul && echo   已保全 fastpig.db
     if exist FastPig\fastpig.db-wal move FastPig\fastpig.db-wal "%KEEP%\" >nul
     if exist FastPig\fastpig.db-shm move FastPig\fastpig.db-shm "%KEEP%\" >nul
+    if exist FastPig\web-dist     move FastPig\web-dist     "%KEEP%\web-dist"     >nul && echo   已保全 web-dist
+    if exist FastPig\config.properties move FastPig\config.properties "%KEEP%\config.properties" >nul && echo   已保全 config.properties
 
     rmdir /s /q FastPig
     echo 已删除旧的 FastPig 目录
@@ -160,7 +167,11 @@ if errorlevel 1 (
 
 echo.
 echo [5/5] 复制配置文件并还原用户数据...
-if exist config.properties (
+REM 安装目录里原来那份 config.properties 才是线上在用的（含网页端登录散列、同步配置），
+REM 有它就别再拿仓库根那份开发配置去盖，否则升级一次等于把口令重置。
+if exist "%KEEP%\config.properties" (
+    echo   保留安装目录原有的 config.properties，不用仓库根配置覆盖
+) else if exist config.properties (
     copy config.properties FastPig\config.properties
     echo 已复制 config.properties 到 FastPig 目录
 )
@@ -190,7 +201,6 @@ REM 把 [3/5] 保全的数据移回 FastPig 目录。
 REM vector_index 里的 .schema_version 为当前版本时启动不会全量重建；
 REM notes 与 fastpig.db 在位时同步只拉云端版本更高的笔记。
 :restore_data
-if not exist "%KEEP%" goto :eof
 if not exist FastPig mkdir FastPig
 if exist "%KEEP%\notes"        move "%KEEP%\notes"        FastPig\notes        >nul && echo   已还原 notes
 if exist "%KEEP%\models"       move "%KEEP%\models"       FastPig\models       >nul && echo   已还原 models
@@ -198,6 +208,16 @@ if exist "%KEEP%\vector_index" move "%KEEP%\vector_index" FastPig\vector_index >
 if exist "%KEEP%\fastpig.db"   move "%KEEP%\fastpig.db"   FastPig\fastpig.db   >nul && echo   已还原 fastpig.db
 if exist "%KEEP%\fastpig.db-wal" move "%KEEP%\fastpig.db-wal" FastPig\ >nul
 if exist "%KEEP%\fastpig.db-shm" move "%KEEP%\fastpig.db-shm" FastPig\ >nul
+if exist "%KEEP%\config.properties" move /y "%KEEP%\config.properties" FastPig\config.properties >nul && echo   已还原 config.properties
+if exist "%KEEP%\web-dist" move "%KEEP%\web-dist" FastPig\web-dist >nul && echo   已还原 web-dist
+REM 全新安装（没有可还原的 web-dist）时，直接拿前端构建产物顶上；否则网页端会整站 404。
+if not exist FastPig\web-dist if exist web\dist (
+    xcopy /e /i /q web\dist FastPig\web-dist >nul && echo   已从 web\dist 装入 web-dist
+)
+if not exist FastPig\web-dist (
+    echo ⚠ 安装目录没有 web-dist：网页端会整站 404。
+    echo    先在 web\ 下 npm run build，再把 web\dist 拷成 FastPig\web-dist。
+)
 REM 异常退出残留的锁会让 Lucene 报 Lock held by another program
 if exist FastPig\vector_index\write.lock del /q FastPig\vector_index\write.lock
 rmdir /s /q "%KEEP%" 2>nul
