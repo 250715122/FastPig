@@ -15,6 +15,7 @@ import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockLocation;
+import com.gt.kb.repo.SearchLog;
 import com.gt.kb.search.SearchFilter;
 import com.gt.kb.search.SearchProfile;
 import com.gt.service.NoteService;
@@ -79,6 +80,7 @@ public final class WebContext implements AutoCloseable {
     private final NoteService service;
     private final WebIndexer indexer;
     private final WebEvents events;
+    private final SearchLog searchLog;
     private final WebAuth auth = new WebAuth();
     private final Object writeLock = new Object();
     private final long startedAt = System.currentTimeMillis();
@@ -93,6 +95,7 @@ public final class WebContext implements AutoCloseable {
         this.storage = new NoteFileStorage(baseDir.toString());
         this.service = new NoteService(repository, storage);
         this.indexer = new WebIndexer(events, service.blockRepository());
+        this.searchLog = new SearchLog(baseDir.resolve("searchlog.db").toString());
         DbSyncService.getInstance().setNoteService(service);
     }
 
@@ -405,10 +408,38 @@ public final class WebContext implements AutoCloseable {
         Map<String, Double> weights = new LinkedHashMap<>();
         com.gt.kb.search.HybridSearcher.weights().forEach((k, v) -> weights.put(k.name(), v));
         String message = indexer.available() ? "" : String.valueOf(indexer.status().get("message"));
+        long took = System.currentTimeMillis() - t0;
+        logSearch(query.strip(), profile, params, hits, took, indexer.available());
         return new SearchResponse(query.strip(), profile.name().toLowerCase(Locale.ROOT), hits, hits.size(),
-                System.currentTimeMillis() - t0, indexer.available(), message, weights,
+                took, indexer.available(), message, weights,
                 profile.topK(), profile.candidates(),
                 profile.perNoteQuota() == Integer.MAX_VALUE ? 0 : profile.perNoteQuota(), profile.fullBody());
+    }
+
+    /**
+     * 记一行检索日志：谁问了什么、走的哪档、回来几条、排在前面的是哪些块。
+     *
+     * 在检索算完之后再写，took 因此不含写日志本身；写不进去由 SearchLog 自己吞掉，
+     * 调参用的记录不该让一次已经成功的检索变成失败。
+     */
+    private void logSearch(String query, SearchProfile profile, Map<String, String> params,
+                           List<SearchHit> hits, long tookMs, boolean available) {
+        List<String> wanted = new ArrayList<>();
+        for (String name : new String[]{"domain", "topic", "type", "visibility", "layer"}) {
+            String v = params.get(name);
+            if (v != null && !v.isBlank()) {
+                wanted.add(name + "=" + v);
+            }
+        }
+        StringBuilder top = new StringBuilder();
+        for (int i = 0; i < hits.size() && i < 3; i++) {
+            if (i > 0) {
+                top.append(' ');
+            }
+            top.append(hits.get(i).docId());
+        }
+        searchLog.write(query, profile.name().toLowerCase(Locale.ROOT), hits.size(), tookMs,
+                available, String.join(" ", wanted), top.toString());
     }
 
     /** 与桌面首行联想同口径：先 key 前缀，无结果再按描述包含。 */
@@ -815,6 +846,7 @@ public final class WebContext implements AutoCloseable {
     public void close() {
         indexer.close();
         service.close();
+        searchLog.close();
         logger.info("[Web] 核心资源已释放");
     }
 }

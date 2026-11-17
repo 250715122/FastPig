@@ -82,6 +82,9 @@ public enum ConfigKeys {
     KB_CHUNK_OVERLAP_CHARS("kb.chunk.overlap.chars", 100, 0, 1000, Category.KB, true, "索引块段间重叠字数"),
     KB_CHUNK_MIN_CHARS("kb.chunk.min.chars", 30, 0, 500, Category.KB, true, "无标题短块合并阈值"),
     KB_BLOCK_CACHE_MAX_NOTES("kb.block.cache.max.notes", 64, 1, 1000, Category.KB, false, "块缓存笔记数上限"),
+    // 检索日志默认开：调参时唯一能看见「用户到底问了什么、回来几条」的就是它
+    KB_SEARCHLOG_ENABLED("kb.searchlog.enabled", true, null, null, Category.KB, false, "记录检索日志到 searchlog.db"),
+    KB_SEARCHLOG_RETENTION_DAYS("kb.searchlog.retention.days", 180, 1, 3650, Category.KB, false, "检索日志保留天数"),
 
     // ===== 网页端 =====
     WEB_ENABLED("web.enabled", false, null, null, Category.WEB, false, "启用网页端"),

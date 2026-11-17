@@ -1,0 +1,206 @@
+package com.gt.kb.repo;
+
+import com.gt.AppConfig;
+import com.gt.config.ConfigKeys;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 检索日志：一次搜索一行，记下问了什么、走的哪一档、回来几条、谁排在最前。
+ *
+ * 单独一个 searchlog.db，不放 fastpig.db：整库同步模式会把 fastpig.db 原样上传，
+ * 而查询串是「这个人此刻在想什么」，是这份数据里最不该上行的一样。
+ *
+ * 写失败只打日志，不往外抛：调参用的记录不该让一次检索失败。
+ */
+public final class SearchLog implements AutoCloseable {
+
+    private static final Logger logger = LogManager.getLogger(SearchLog.class);
+
+    /** 查询串与命中块列表都截到这里，日志表不该变成第二份正文。 */
+    public static final int MAX_TEXT = 200;
+
+    /** 攒够这么多条再清一次过期记录：清表是写操作，不能每查一次就来一遍。 */
+    private static final int PRUNE_EVERY = 200;
+
+    /** 一行的读回视图，字段与建表语句同序。 */
+    public record Row(long ts, String query, String tier, int hits, long tookMs,
+                      boolean available, String filters, String topBlocks) {
+    }
+
+    private final String dbPath;
+    private Connection conn;
+    private int writesSincePrune;
+    private boolean broken;
+
+    public SearchLog(String dbPath) {
+        this.dbPath = dbPath;
+        initialize();
+    }
+
+    /**
+     * 打不开就自己退出服务：检索日志是调参用的旁路，
+     * 一份写不进去的记录不该让网页端起不来，也不该让一次检索失败。
+     */
+    private synchronized void initialize() {
+        try (Statement st = connection().createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS kb_search_log (\n" +
+                    "ts INTEGER,\n" +
+                    "query TEXT,\n" +
+                    "tier TEXT,\n" +
+                    "hits INTEGER,\n" +
+                    "took_ms INTEGER,\n" +
+                    "available INTEGER,\n" +
+                    "filters TEXT,\n" +
+                    "top_blocks TEXT\n" +
+                    ")");
+            // 没有主键：同一毫秒的两次查询是常态，按 ts 查而不是按 id
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_log_ts ON kb_search_log(ts)");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_log_tier ON kb_search_log(tier, ts)");
+        } catch (SQLException e) {
+            broken = true;
+            close();
+            logger.warn("[SearchLog] 检索日志不可用，本次运行不记录: {}", e.getMessage());
+            return;
+        }
+        pruneExpired();
+    }
+
+    private Connection connection() throws SQLException {
+        if (conn == null || conn.isClosed()) {
+            conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA journal_mode=WAL");
+                st.execute("PRAGMA synchronous=NORMAL");
+                // 网页端多个标签页并发检索，撞车时排队而不是抛 SQLITE_BUSY
+                st.execute("PRAGMA busy_timeout=5000");
+            }
+        }
+        return conn;
+    }
+
+    /**
+     * 记一次检索。
+     *
+     * @param filters 收窄条件原样存字符串（domain=运维 layer=curated 这种），便于看是谁把结果卡没了
+     * @param topBlocks 排在最前的几个块 ID，失手时先看这里
+     */
+    public void write(String query, String tier, int hits, long tookMs, boolean available,
+                      String filters, String topBlocks) {
+        if (broken || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_SEARCHLOG_ENABLED)) {
+            return;
+        }
+        String sql = "INSERT INTO kb_search_log(ts, query, tier, hits, took_ms, available, filters, top_blocks)"
+                + " VALUES(?,?,?,?,?,?,?,?)";
+        synchronized (this) {
+            try (PreparedStatement ps = connection().prepareStatement(sql)) {
+                ps.setLong(1, System.currentTimeMillis());
+                ps.setString(2, clip(query));
+                ps.setString(3, tier == null ? "" : tier);
+                ps.setInt(4, hits);
+                ps.setLong(5, tookMs);
+                ps.setInt(6, available ? 1 : 0);
+                ps.setString(7, clip(filters));
+                ps.setString(8, clip(topBlocks));
+                ps.executeUpdate();
+                if (++writesSincePrune >= PRUNE_EVERY) {
+                    writesSincePrune = 0;
+                    pruneExpired();
+                }
+            } catch (SQLException e) {
+                logger.warn("[SearchLog] 写入检索日志失败: {}", e.getMessage());
+            }
+        }
+    }
+
+    /** 最近若干条，新的在前。设置页与调参脚本还没接，先留给测试读。 */
+    public synchronized List<Row> recent(int limit) {
+        if (broken) {
+            return List.of();
+        }
+        List<Row> out = new ArrayList<>();
+        String sql = "SELECT ts, query, tier, hits, took_ms, available, filters, top_blocks"
+                + " FROM kb_search_log ORDER BY ts DESC, rowid DESC LIMIT ?";
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            ps.setInt(1, Math.max(0, limit));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new Row(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getInt(4),
+                            rs.getLong(5), rs.getInt(6) == 1, rs.getString(7), rs.getString(8)));
+                }
+            }
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 读取检索日志失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    public synchronized long count() {
+        if (broken) {
+            return -1;
+        }
+        try (Statement st = connection().createStatement(); ResultSet rs = st.executeQuery(
+                "SELECT COUNT(*) FROM kb_search_log")) {
+            return rs.next() ? rs.getLong(1) : 0;
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 统计检索日志失败: {}", e.getMessage());
+            return -1;
+        }
+    }
+
+    /**
+     * 按 kb.searchlog.retention.days 删掉过期的行。
+     *
+     * 保留天数只认配置，不做「0 表示永久」这种特例：真要留全量，导出成文件比留在表里合适。
+     */
+    public synchronized int pruneExpired() {
+        if (broken) {
+            return 0;
+        }
+        int days = AppConfig.getInstance().getInt(ConfigKeys.KB_SEARCHLOG_RETENTION_DAYS);
+        if (days <= 0) {
+            return 0;
+        }
+        long cutoff = System.currentTimeMillis() - days * 86_400_000L;
+        try (PreparedStatement ps = connection().prepareStatement(
+                "DELETE FROM kb_search_log WHERE ts < ?")) {
+            ps.setLong(1, cutoff);
+            int n = ps.executeUpdate();
+            if (n > 0) {
+                logger.info("[SearchLog] 清掉 {} 条 {} 天前的检索日志", n, days);
+            }
+            return n;
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 清理过期日志失败: {}", e.getMessage());
+            return 0;
+        }
+    }
+
+    private static String clip(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        return value.length() <= MAX_TEXT ? value : value.substring(0, MAX_TEXT);
+    }
+
+    @Override
+    public synchronized void close() {
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (SQLException e) {
+                logger.warn("[SearchLog] 关闭连接失败: {}", e.getMessage());
+            }
+            conn = null;
+        }
+    }
+}
