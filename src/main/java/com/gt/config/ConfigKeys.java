@@ -59,6 +59,7 @@ public enum ConfigKeys {
     INDEX_CONTENT_MAX_CHARS("index.content.max.chars", 300, 50, 4000, Category.INDEX, true, "块索引正文最大字数"),
     INDEX_SNIPPET_MAX_CHARS("index.snippet.max.chars", 200, 50, 2000, Category.INDEX, true, "结果摘要最大字数"),
     INDEX_SAVE_DELAY_MS("index.save.delay.ms", 2000L, 0L, 60000L, Category.INDEX, false, "保存后建索引延迟（毫秒）"),
+    INDEX_READONLY_REFRESH_MS("index.readonly.refresh.ms", 2000, 0, 60000, Category.INDEX, false, "只读索引刷新间隔（毫秒）"),
     MODEL_FILE("model.file", "bge-small-zh-v1.5.onnx", null, null, Category.INDEX, true, "模型文件名"),
     MODEL_URL("model.url", "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model.onnx", null, null, Category.INDEX, false, "模型下载地址"),
     MODEL_VOCAB_URL("model.vocab.url", "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/vocab.txt", null, null, Category.INDEX, false, "词表下载地址"),

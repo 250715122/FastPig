@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { md5 } from 'js-md5'
 import { api, ApiError, setUnauthorizedHandler } from './api'
 import { events } from './events'
-import { splitHeader } from './format'
+import { BLOCK_STATUS, splitHeader } from './format'
 import { localBlockDetail, parseLocalBlocks } from './blocks'
 import {
   decryptBody,
@@ -243,6 +243,7 @@ interface State {
   loadBlocks: (key: string) => Promise<void>
   openBlock: (blockId: string) => Promise<void>
   toggleBlockSecret: (blockId: string) => Promise<void>
+  setBlockStatus: (blockId: string, status: string) => Promise<void>
   requestJump: (line: number, ch?: number, selectTo?: number) => void
 
   unlock: (key: string, password: string, useMaster: boolean) => Promise<void>
@@ -769,15 +770,7 @@ export const useStore = create<State>((set, get) => ({
   async toggleBlockSecret(blockId) {
     const cur = get().blockDetail
     if (!cur || cur.blockId !== blockId) return
-    // 标记写在正文的块 ID 行上：编辑器里那份未保存的旧正文一旦落盘，就把刚写的标记盖掉了
-    if (get().dirty && get().currentKey === cur.noteKey) {
-      get().toast({
-        kind: 'warn',
-        text: '先保存这篇笔记',
-        detail: '标记是写在正文的块 ID 行里的，编辑器里还有未保存的修改时点标记，保存会把标记一起丢掉。',
-      })
-      return
-    }
+    if (guardUnsavedBody(get, cur.noteKey)) return
     try {
       const next = await api.setBlockSensitivity(blockId, !cur.secret)
       set({ blockDetail: next })
@@ -791,6 +784,25 @@ export const useStore = create<State>((set, get) => ({
       })
     } catch (e) {
       get().toast({ kind: 'error', text: '标记失败', detail: errText(e) })
+    }
+  },
+
+  async setBlockStatus(blockId, status) {
+    const cur = get().blockDetail
+    if (!cur || cur.blockId !== blockId || (cur.status ?? 'draft') === status) return
+    if (guardUnsavedBody(get, cur.noteKey)) return
+    try {
+      const next = await api.setBlockStatus(blockId, status)
+      set({ blockDetail: next })
+      if (get().currentKey === next.noteKey) void get().openNote(next.noteKey)
+      const s = BLOCK_STATUS[next.status ?? 'draft'] ?? BLOCK_STATUS.draft
+      get().toast({
+        kind: next.status === 'deprecated' || next.status === 'archived' ? 'warn' : 'success',
+        text: `这个块已标为${s.label}`,
+        detail: s.detail,
+      })
+    } catch (e) {
+      get().toast({ kind: 'error', text: '改状态失败', detail: errText(e) })
     }
   },
 
@@ -991,8 +1003,16 @@ export const useStore = create<State>((set, get) => ({
     set({ searching: true, searchError: null, sideTab: 'search', showSide: true })
     try {
       const f = get().searchFilter
+      // 后端过滤参数叫 type，界面字段叫 noteType（跟笔记实体一个名）
+      const wanted: Record<string, string> = {
+        domain: f.domain,
+        topic: f.topic,
+        type: f.noteType,
+        visibility: f.visibility,
+        layer: f.layer,
+      }
       const filter: Record<string, string> = {}
-      for (const [k, v] of Object.entries(f)) if (v) filter[k] = v
+      for (const [k, v] of Object.entries(wanted)) if (v) filter[k] = v
       const res = await api.search(query, get().tier, filter)
       set({ searchResult: res, searching: false, activeHit: res.hits[0]?.docId ?? null })
     } catch (e) {
@@ -1006,6 +1026,11 @@ export const useStore = create<State>((set, get) => ({
 
   setTier(t) {
     set({ tier: t })
+    // AI 档位的可见性由档位定死（只给 ai），留着 human/private 会被后端拒成 400
+    const f = get().searchFilter
+    if (t === 'ai' && f.visibility !== '' && f.visibility !== 'ai') {
+      set({ searchFilter: { ...f, visibility: '' } })
+    }
     if (get().query.trim().length >= 2) void get().runSearch()
   },
 
@@ -1325,6 +1350,21 @@ function errText(e: unknown): string {
   if (e instanceof WrongPasswordError) return '密码错误'
   if (e instanceof Error) return e.message
   return String(e)
+}
+
+/**
+ * 块属性（敏感标记、状态）写在正文的块 ID 行上：编辑器里那份未保存的旧正文一旦落盘，
+ * 就把刚写的属性盖掉了。所以改属性前先挡住这个窗口。
+ */
+function guardUnsavedBody(get: Get, noteKey: string): boolean {
+  const s = get()
+  if (!s.dirty || s.currentKey !== noteKey) return false
+  s.toast({
+    kind: 'warn',
+    text: '先保存这篇笔记',
+    detail: '块属性是写在正文的块 ID 行里的，编辑器里还有未保存的修改时改属性，保存会把属性一起丢掉。',
+  })
+  return true
 }
 
 /**

@@ -65,12 +65,16 @@ export default function StatusBar() {
         </span>
       ) : indexStatus?.available ? (
         <button
-          className="status-pill live"
-          title={`向量索引就绪 · ${indexStatus.provider} · ${indexStatus.dimension} 维 · 点击重建`}
-          onClick={() => void rebuildIndex()}
+          className={`status-pill ${indexStatus.readOnly ? 'busy' : 'live'}`}
+          title={
+            indexStatus.readOnly
+              ? indexStatus.message + '（点击尝试升回可写）'
+              : `向量索引就绪 · ${indexStatus.provider} · ${indexStatus.dimension} 维 · 点击重建`
+          }
+          onClick={() => void (indexStatus.readOnly ? reconnectIndex() : rebuildIndex())}
         >
           <Icon name="database" size={11} />
-          索引 {indexStatus.indexedCount}
+          {indexStatus.readOnly ? `索引 ${indexStatus.indexedCount} · 只读` : `索引 ${indexStatus.indexedCount}`}
         </button>
       ) : (
         <button

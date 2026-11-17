@@ -78,10 +78,11 @@ public final class DefaultChunker implements Chunker {
                 Boundary prev = candidates.get(i - 1);
                 if (prev != null && prev.id == null) {
                     prev.id = id.get().id();
+                    prev.status = statusOrNull(id.get());
                     // 原文里已有 ID 的块必须始终成块，否则改切分级别会让 ID 凭空消失
                     prev.pinned = true;
                 } else {
-                    candidates.put(i, Boundary.forced(i, id.get().id()));
+                    candidates.put(i, Boundary.forced(i, id.get().id(), statusOrNull(id.get())));
                 }
                 continue;
             }
@@ -103,7 +104,7 @@ public final class DefaultChunker implements Chunker {
         List<Heading> stack = new ArrayList<>();
         int first = selected.isEmpty() ? lines.length : selected.get(0).line;
         if (hasText(lines, 0, first - 1)) {
-            pieces.add(makePiece(lines, 0, 0, first - 1, KnowledgeBlock.LEVEL_FALLBACK, "", null,
+            pieces.add(makePiece(lines, 0, 0, first - 1, KnowledgeBlock.LEVEL_FALLBACK, "", null, null,
                     pathOf(desc, stack), false));
         }
 
@@ -123,7 +124,8 @@ public final class DefaultChunker implements Chunker {
                 parentPath = pathOf(desc, stack);
                 stack.add(new Heading(b.level, b.title));
             }
-            Piece p = makePiece(lines, b.line, b.line + 1, end, b.level, b.title, b.id, parentPath, !b.forced);
+            Piece p = makePiece(lines, b.line, b.line + 1, end, b.level, b.title, b.id, b.status,
+                    parentPath, !b.forced);
             if (p.titled || hasText(lines, p.bodyFrom, p.end)) {
                 pieces.add(p);
             }
@@ -213,6 +215,7 @@ public final class DefaultChunker implements Chunker {
         int bodyFrom = parent.bodyFrom;
         int curLevel = parent.level;
         String curTitle = parent.title;
+        String curStatus = parent.status;
         List<String> curPath = withoutOwnTitle(parent);
         boolean curTitled = parent.titled;
         for (Boundary b : inner) {
@@ -220,7 +223,8 @@ public final class DefaultChunker implements Chunker {
                 continue;
             }
             if (hasText(lines, bodyFrom, b.line - 1)) {
-                out.add(makePiece(lines, start, bodyFrom, b.line - 1, curLevel, curTitle, null, curPath, curTitled));
+                out.add(makePiece(lines, start, bodyFrom, b.line - 1, curLevel, curTitle, null, curStatus,
+                        curPath, curTitled));
             }
             start = b.line;
             bodyFrom = b.line + 1;
@@ -230,7 +234,8 @@ public final class DefaultChunker implements Chunker {
             curTitled = true;
         }
         if (curTitled || hasText(lines, bodyFrom, parent.end)) {
-            out.add(makePiece(lines, start, bodyFrom, parent.end, curLevel, curTitle, null, curPath, curTitled));
+            out.add(makePiece(lines, start, bodyFrom, parent.end, curLevel, curTitle, null, curStatus,
+                    curPath, curTitled));
         }
         return out.isEmpty() ? List.of(parent) : out;
     }
@@ -383,7 +388,8 @@ public final class DefaultChunker implements Chunker {
     // ==================== 组装 ====================
 
     private static Piece makePiece(String[] lines, int start, int bodyFrom, int end, int level,
-                                   String title, String id, List<String> parentPath, boolean titled) {
+                                   String title, String id, String status, List<String> parentPath,
+                                   boolean titled) {
         int last = end;
         while (last > start && lines[last].isBlank()) {
             last--;
@@ -418,6 +424,7 @@ public final class DefaultChunker implements Chunker {
         p.title = realTitle;
         p.titled = titled && !realTitle.isEmpty();
         p.id = id;
+        p.status = status;
         p.path = List.copyOf(path);
         p.body = body;
         return p;
@@ -431,6 +438,7 @@ public final class DefaultChunker implements Chunker {
         p.level = src.level;
         p.title = src.title;
         p.titled = src.titled;
+        p.status = src.status;
         p.path = src.path;
         p.body = body;
         return p;
@@ -440,9 +448,20 @@ public final class DefaultChunker implements Chunker {
         List<KnowledgeBlock> out = new ArrayList<>(pieces.size());
         for (Piece p : pieces) {
             out.add(new KnowledgeBlock(effectiveId(p, noteKey), noteKey, p.title, p.level, p.path, p.body,
-                    p.start + 1, p.end + 1, null, BlockMeta.EMPTY));
+                    p.start + 1, p.end + 1, null, metaOf(p)));
         }
         return out;
+    }
+
+    /** 只有标了状态的块才建 BlockMeta：draft 与 {@link BlockMeta#EMPTY} 等价，模型里不该有两种写法。 */
+    private static BlockMeta metaOf(Piece p) {
+        return p.status == null ? BlockMeta.EMPTY : new BlockMeta(null, p.status, null, null, null, null);
+    }
+
+    /** ID 行上的状态；draft 归成 null，表示「原文没治理过这一块」。 */
+    private static String statusOrNull(BlockIdCodec.IdLine line) {
+        String status = BlockIdCodec.statusOf(line);
+        return BlockMeta.STATUS_DRAFT.equals(status) ? null : status;
     }
 
     private static String effectiveId(Piece p, String noteKey) {
@@ -510,6 +529,7 @@ public final class DefaultChunker implements Chunker {
         final String title;
         final boolean forced;
         String id;
+        String status;
         boolean pinned;
 
         Boundary(int line, int level, String title, boolean forced) {
@@ -519,9 +539,10 @@ public final class DefaultChunker implements Chunker {
             this.forced = forced;
         }
 
-        static Boundary forced(int line, String id) {
+        static Boundary forced(int line, String id, String status) {
             Boundary b = new Boundary(line, KnowledgeBlock.LEVEL_FALLBACK, "", true);
             b.id = id;
+            b.status = status;
             b.pinned = true;
             return b;
         }
@@ -535,6 +556,7 @@ public final class DefaultChunker implements Chunker {
         String title = "";
         boolean titled;
         String id;
+        String status;
         List<String> path = List.of();
         String body = "";
     }

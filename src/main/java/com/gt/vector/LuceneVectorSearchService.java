@@ -83,9 +83,9 @@ public class LuceneVectorSearchService implements VectorSearchService {
     private static final String FIELD_NOTE_META = "note_meta";
     private static final String FIELD_UPDATED_AT = "updated_at";
 
-    /** 增量比对只读这三个字段，不必把摘要等无关存储字段一起反序列化。 */
+    /** 增量比对只读这四个字段，不必把摘要等无关存储字段一起反序列化。 */
     private static final Set<String> STATE_FIELDS =
-            Set.of(FIELD_DOC_ID, FIELD_CONTENT_HASH, FIELD_NOTE_META);
+            Set.of(FIELD_DOC_ID, FIELD_CONTENT_HASH, FIELD_NOTE_META, FIELD_STATUS);
 
     /**
      * 精确通道只认查询里的 ASCII 串：命令、参数、配置项、报错。中文部分交给 BM25 与向量，
@@ -118,6 +118,9 @@ public class LuceneVectorSearchService implements VectorSearchService {
     private volatile String errorMessage;
     /** 初始化失败的原因是不是「写锁被别的进程占着」，决定提示措辞与能否重试。 */
     private volatile boolean lockContended;
+    /** 抢不到写锁但盘上有对端提交的索引：只读打开，三路检索照常，本进程不写索引。 */
+    private volatile boolean readOnly;
+    private volatile long lastReadOnlyRefreshAt;
 
     public LuceneVectorSearchService() {
         this(EmbeddingService.getInstance());
@@ -169,6 +172,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
             available = true;
             lockContended = false;
+            readOnly = false;
             errorMessage = null;
             logger.info("索引初始化完成，索引目录: {}", indexPath);
             logger.info("当前索引数量: {}", getIndexedCount());
@@ -178,12 +182,62 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
         } catch (Exception e) {
             lockContended = isLockFailure(e);
-            errorMessage = lockContended ? lockContendedMessage() : "索引初始化失败: " + e.getMessage();
             // 失败时可能已经打开了 Directory（甚至半开的 Writer），不释放的话
             // 重试初始化会再多一个句柄，Windows 上还会把目录锁住让对端更难抢到锁。
             close();
+            if (lockContended && openReadOnly()) {
+                logger.info("写锁在另一个进程，索引以只读方式接入: {}", indexPath);
+                logger.info("当前索引数量: {}", getIndexedCount());
+                return;
+            }
+            errorMessage = lockContended ? lockContendedMessage() : "索引初始化失败: " + e.getMessage();
             logger.error(errorMessage, e);
         }
+    }
+
+    /**
+     * 抢不到写锁时的退路：把索引当只读打开。
+     *
+     * 读路径本来就不需要写锁：DirectoryReader.open(Directory) 读的是对端最近一次 commit，
+     * 因此精确/关键词/语义三路全部可用，代价只是本进程不写索引、结果最多滞后一个 commit。
+     * 盘上还没有任何提交（对端第一次重建）时无快照可读，退回原来的报错。
+     */
+    private boolean openReadOnly() {
+        try {
+            directory = FSDirectory.open(indexPath);
+            analyzer = analyzerOf(AppConfig.getInstance().getString(ConfigKeys.INDEX_ANALYZER));
+            reader = DirectoryReader.open(directory);
+            searcher = new IndexSearcher(reader);
+            readOnly = true;
+            available = true;
+            lastReadOnlyRefreshAt = System.currentTimeMillis();
+            return true;
+        } catch (Exception e) {
+            close();
+            logger.warn("只读接入索引失败: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 只读模式下再抢一次写锁。
+     *
+     * 对端退出后不该只能重启进程：放掉只读句柄重新走一遍初始化，抢到就升回可写，
+     * 抢不到会再次落回只读，检索始终不断。
+     */
+    public synchronized void retryWritable() {
+        if (!readOnly) {
+            return;
+        }
+        Path dir = indexPath;
+        close();
+        if (dir != null) {
+            initialize(dir);
+        }
+    }
+
+    public boolean isReadOnly() {
+        return readOnly;
     }
 
     /**
@@ -226,6 +280,10 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * 全量重建完成后调用，落盘当前结构版本
      */
     public void markSchemaCurrent() {
+        // 版本标记是给持有写锁的一端在重建完成后落盘的：只读端写它会让对端误以为盘上已是新结构
+        if (readOnly) {
+            return;
+        }
         try {
             if (indexPath != null) {
                 Files.writeString(indexPath.resolve(SCHEMA_FILE), String.valueOf(SCHEMA_VERSION));
@@ -255,6 +313,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * 因此一篇有上百个块的长笔记改动一处，代价也只是一次 embed。
      * 笔记级分类（domain/topic/visibility/layer/desc）变了也要整篇重算，
      * 否则过滤字段会停在旧值 —— 例如笔记改成个人域后仍对 AI 可见。
+     * 块状态变了同样要重写：状态是过滤字段，不参与 content_hash，
+     * 只靠哈希比对的话「标记已废弃」会永远停在索引里不生效。多算一次 embed 换这个正确性。
      *
      * @param note   笔记元数据，提供分类过滤字段
      * @param blocks 索引文档列表，由 {@link IndexBlocks#of} 产出
@@ -263,6 +323,10 @@ public class LuceneVectorSearchService implements VectorSearchService {
     public void indexNote(NoteDto note, List<KnowledgeBlock> blocks) {
         if (!available) {
             logger.error("服务不可用");
+            return;
+        }
+        if (readOnly) {
+            logger.info("只读索引：写锁在别的进程，跳过 {}", note == null || note.key == null ? "-" : note.key);
             return;
         }
         if (note == null || note.key == null || note.key.isEmpty()) {
@@ -278,7 +342,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
             current.add(block.id());
             BlockState state = old.get(block.id());
             if (state == null || !state.contentHash().equals(block.contentHash())
-                    || !state.noteMeta().equals(meta)) {
+                    || !state.noteMeta().equals(meta)
+                    || !state.status().equals(block.meta().status())) {
                 changed.add(block);
             }
         }
@@ -316,7 +381,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * @param blocks           已计算好向量的索引块列表
      */
     public void batchWriteWithVectors(Set<String> noteKeysToRemove, List<IndexedBlock> blocks) {
-        if (!available || blocks.isEmpty()) {
+        if (!available || readOnly || blocks.isEmpty()) {
             return;
         }
 
@@ -358,7 +423,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * 移除笔记的所有索引
      */
     public void removeNoteIndex(String noteKey) {
-        if (!available) {
+        if (!available || readOnly) {
             return;
         }
         
@@ -422,7 +487,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
                 if (id != null) {
                     blocks.put(id, new BlockState(
                             Objects.requireNonNullElse(doc.get(FIELD_CONTENT_HASH), ""),
-                            Objects.requireNonNullElse(doc.get(FIELD_NOTE_META), "")));
+                            Objects.requireNonNullElse(doc.get(FIELD_NOTE_META), ""),
+                            Objects.requireNonNullElse(doc.get(FIELD_STATUS), BlockMeta.STATUS_DRAFT)));
                 }
             }
         } catch (Exception e) {
@@ -443,7 +509,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * @param blocksToWrite  需要写入的已计算向量的块列表
      */
     public void differentialUpdate(String noteKey, Set<String> docIdsToRemove, List<IndexedBlock> blocksToWrite) {
-        if (!available) {
+        if (!available || readOnly) {
             return;
         }
 
@@ -503,6 +569,11 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
         logger.debug("搜索查询: {}", query);
 
+        // 只读模式下没有写入方会触发 refresh，靠这里按节流重开 reader 才能看到对端的新提交
+        if (readOnly) {
+            refreshReadOnly();
+        }
+
         // ONNX 推理耗时可观，放在读锁内会和索引写入互相拖累。
         // 推理本身不需要 searcher，所以先在锁外算好向量，进锁后再取 searcher。
         float[] queryVector = embedder.embed(query);
@@ -552,7 +623,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * 命中索引段时要取所属知识块的整块正文，AI 才拿得到完整上下文。
      * 未注入块仓库时保留摘要，检索本身不受影响。
      *
-     * 命中笔记名文档要单独走 {@link IndexBlocks#withoutSecrets}：那条路拿到的是整篇正文，
+     * 命中笔记名文档要单独走 {@link IndexBlocks#bodyForAi}：那条路拿到的是整篇正文，
      * 敏感块「不进索引」的拦截对它无效，不剔就等于绕过标记把全文（含口令）交给模型。
      */
     private void fillFullBody(List<VectorSearchResult> results) {
@@ -562,7 +633,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
         for (VectorSearchResult r : results) {
             if (r.blockId.isEmpty()) {
                 String body = blockRepository.loadNoteText(r.noteKey);
-                r.content = IndexBlocks.withoutSecrets(body, blockRepository.listBlocks(r.noteKey));
+                r.content = IndexBlocks.bodyForAi(body, blockRepository.listBlocks(r.noteKey));
             } else {
                 blockRepository.getBlock(r.blockId).ifPresent(b -> r.content = b.body());
             }
@@ -816,7 +887,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
     
     @Override
     public void clearAll() {
-        if (!available) {
+        if (!available || readOnly) {
             return;
         }
         
@@ -868,6 +939,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
             }
             searcher = null;
             available = false;
+            readOnly = false;
         } catch (Exception e) {
             logger.error("关闭索引失败: {}", e.getMessage(), e);
         } finally {
@@ -888,6 +960,38 @@ public class LuceneVectorSearchService implements VectorSearchService {
             }
         }
         searcher = new IndexSearcher(reader);
+    }
+
+    /**
+     * 只读模式下按节流重开 reader。
+     *
+     * openIfChanged 读的是盘上最新的 commit，对端写完提交后这里就能看见；
+     * 节流是因为重开要重读 commit point 和各分片元数据，每次查询都做太贵。
+     * 换 reader 必须排他，否则正在跑的搜索会踩到刚关掉的旧 reader。
+     */
+    private void refreshReadOnly() {
+        long interval = AppConfig.getInstance().getInt(ConfigKeys.INDEX_READONLY_REFRESH_MS);
+        long now = System.currentTimeMillis();
+        if (now - lastReadOnlyRefreshAt < interval) {
+            return;
+        }
+        lastReadOnlyRefreshAt = now;
+
+        lock.writeLock().lock();
+        try {
+            if (readOnly && reader != null) {
+                DirectoryReader changed = DirectoryReader.openIfChanged(reader);
+                if (changed != null) {
+                    reader.close();
+                    reader = changed;
+                    searcher = new IndexSearcher(reader);
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("只读索引刷新失败: {}", e.getMessage());
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
     
     private Document buildDocument(IndexedBlock indexed) {
@@ -973,8 +1077,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
     public record IndexedBlock(NoteDto note, KnowledgeBlock block, float[] vector) {
     }
 
-    /** 差量比对依据：块内容哈希 + 笔记级分类签名，任一不同就要重算。 */
-    public record BlockState(String contentHash, String noteMeta) {
+    /** 差量比对依据：块内容哈希 + 笔记级分类签名 + 块状态，任一不同就要重写这条文档。 */
+    public record BlockState(String contentHash, String noteMeta, String status) {
     }
 
     /** 一个通道的查询构造器，允许抛 IOException 由调用方统一兜住。 */

@@ -109,7 +109,7 @@ class IndexBlocksTest {
         assertTrue(blocks.stream().noneMatch(b -> "ku_bbbb3333".equals(b.parentBlockId())), blocks.toString());
         assertTrue(blocks.stream().anyMatch(b -> "ku_aaaa2222".equals(b.id())
                         || "ku_aaaa2222".equals(b.parentBlockId())), "同篇其它块不该被牵连: " + blocks);
-        // 笔记名文档代表整篇，它一直都在，敏感内容由 withoutSecrets 在回源那一层剔
+        // 笔记名文档代表整篇，它一直都在，敏感内容由 bodyForAi 在回源那一层剔
         assertEquals(1, blocks.stream().filter(IndexBlocks::isNoteDoc).count());
     }
 
@@ -129,19 +129,19 @@ class IndexBlocksTest {
     }
 
     @Test
-    @DisplayName("withoutSecrets 只剔敏感段，其余正文原样留给模型")
-    void withoutSecretsStripsMarkedRangesOnly() {
+    @DisplayName("bodyForAi 只剔敏感段，其余正文原样留给模型")
+    void bodyForAiStripsMarkedRangesOnly() {
         String body = HOST + SECRET_TAIL;
         List<KnowledgeBlock> knowledge = new DefaultChunker()
                 .chunk("mysql", "MySQL 运维", body, ChunkProfile.forNote(null, null));
 
-        String stripped = IndexBlocks.withoutSecrets(body, knowledge);
+        String stripped = IndexBlocks.bodyForAi(body, knowledge);
         assertFalse(stripped.contains("hunter7"), stripped);
         assertFalse(stripped.contains("ku:bbbb3333"), stripped);
         assertTrue(stripped.contains("先装包。"), stripped);
 
         // 一个标记都没有时不许动正文一个字
-        assertEquals(HOST, IndexBlocks.withoutSecrets(HOST, knowledge));
+        assertEquals(HOST, IndexBlocks.bodyForAi(HOST, knowledge));
     }
 
     @Test
@@ -150,9 +150,87 @@ class IndexBlocksTest {
         String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n\n"
                 + "<!-- ku:bbbb3333 sensitivity=secret -->\n口令是 hunter7。\n";
 
-        String stripped = IndexBlocks.withoutSecrets(body, List.of());
+        String stripped = IndexBlocks.bodyForAi(body, List.of());
         assertFalse(stripped.contains("ku:bbbb3333"), stripped);
         assertTrue(stripped.contains("先装包。"), stripped);
+    }
+
+    // ==================== 块状态 ====================
+
+    private static final String DEPRECATED_TAIL =
+            "\n\n# 旧集群\n<!-- ku:cccc4444 status=deprecated -->\n\n已经下线的那套地址是 10.0.0.7。\n";
+
+    @Test
+    @DisplayName("状态随 ID 行进索引文档：块还在，只是不再是给 AI 的那份")
+    void statusTravelsIntoIndexDocs() {
+        String body = HOST + DEPRECATED_TAIL;
+        List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql", body));
+        List<KnowledgeBlock> governed = blocks.stream()
+                .filter(b -> "ku_cccc4444".equals(b.id())).toList();
+
+        assertEquals(1, governed.size(), blocks.toString());
+        assertEquals("deprecated", governed.get(0).meta().status());
+        assertTrue(blocks.stream().filter(b -> !"ku_cccc4444".equals(b.id()))
+                .allMatch(b -> "draft".equals(b.meta().status())), blocks.toString());
+        // 废弃不等于删除：正文照旧留档，人还能搜到
+        assertTrue(blocks.stream().anyMatch(b -> "ku_cccc4444".equals(b.id())), blocks.toString());
+    }
+
+    /** 没有标题、又短于阈值的块会被并进上一块，状态得靠行号区间跟着宿主一起走。 */
+    @Test
+    @DisplayName("短废弃块被并进邻居时，邻居一起按废弃处理")
+    void mergedShortDeprecatedBlockTakesHostWithIt() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
+                + "\n\n<!-- ku:cccc4444 status=deprecated -->\n已经下线的地址是 10.0.0.7。\n";
+
+        List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql", body));
+        assertTrue(blocks.stream().noneMatch(b -> "ku_cccc4444".equals(b.id())),
+                "短块本该被并进邻居: " + blocks);
+        List<KnowledgeBlock> hosts = blocks.stream()
+                .filter(b -> b.body().contains("10.0.0.7")).toList();
+        assertFalse(hosts.isEmpty(), "基线：这段确实被并进了别的块");
+        assertTrue(hosts.stream().allMatch(b -> "deprecated".equals(b.meta().status())),
+                "被吞掉的废弃块没有连带宿主: " + hosts);
+
+        // 同一份正文、同一套切分，只去掉状态标记，宿主就该是 draft
+        List<KnowledgeBlock> plain = IndexBlocks.of(note("mysql",
+                body.replace(" status=deprecated", "")));
+        assertTrue(plain.stream().filter(b -> b.body().contains("10.0.0.7"))
+                .allMatch(b -> "draft".equals(b.meta().status())), plain.toString());
+    }
+
+    @Test
+    @DisplayName("笔记名文档不认领块状态，否则第一行是个 ID 就会让它整个消失")
+    void noteDocKeepsItsOwnDraftStatus() {
+        List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql",
+                "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n" + DEPRECATED_TAIL));
+
+        assertEquals("draft", blocks.stream().filter(IndexBlocks::isNoteDoc)
+                .findFirst().orElseThrow().meta().status());
+    }
+
+    @Test
+    @DisplayName("bodyForAi 连同废弃/归档段一起剔，别借着全文回源把过期知识喂给模型")
+    void bodyForAiAlsoStripsRestrictedBlocks() {
+        String body = HOST + DEPRECATED_TAIL;
+        List<KnowledgeBlock> knowledge = new DefaultChunker()
+                .chunk("mysql", "MySQL 运维", body, ChunkProfile.forNote(null, null));
+
+        String stripped = IndexBlocks.bodyForAi(body, knowledge);
+        assertFalse(stripped.contains("10.0.0.7"), stripped);
+        assertFalse(stripped.contains("ku:cccc4444"), stripped);
+        assertTrue(stripped.contains("先装包。"), stripped);
+    }
+
+    @Test
+    @DisplayName("已验证的状态什么都不剔，只有 draft 与 verified 都不该动正文")
+    void verifiedStatusDoesNotHideAnything() {
+        String body = "# 部署\n<!-- ku:aaaa2222 status=verified -->\n\n先装包。\n";
+        List<KnowledgeBlock> knowledge = new DefaultChunker()
+                .chunk("mysql", "MySQL 运维", body, ChunkProfile.forNote(null, null));
+
+        assertEquals(body, IndexBlocks.bodyForAi(body, knowledge));
+        assertEquals("verified", knowledge.get(0).meta().status());
     }
 
     @Test

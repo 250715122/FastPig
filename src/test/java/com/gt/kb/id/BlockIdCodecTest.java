@@ -1,5 +1,6 @@
 package com.gt.kb.id;
 
+import com.gt.kb.model.BlockMeta;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
@@ -134,5 +135,34 @@ public class BlockIdCodecTest {
                 "<!-- ku:7f3ka2mb status=draft status=verified -->").orElseThrow();
         assertEquals("verified", line.attrs().get("status"));
         assertEquals(1, line.attrs().size());
+    }
+
+    @Test
+    public void statusAttrNormalizesAndDropsDefaultValue() {
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockIdCodec.statusOf(BlockIdCodec.IdLine.of(ID)));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockIdCodec.statusOf(null));
+        assertEquals("deprecated", BlockIdCodec.statusOf(
+                BlockIdCodec.parse("<!-- ku:7f3ka2mb status=Deprecated -->").orElseThrow()));
+        // 认不出的值当 draft：拼错一个状态不该把这块知识永久藏起来
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockIdCodec.statusOf(
+                BlockIdCodec.parse("<!-- ku:7f3ka2mb status=destoyed -->").orElseThrow()));
+
+        BlockIdCodec.IdLine verified = BlockIdCodec.withStatus(BlockIdCodec.IdLine.of(ID), "VERIFIED");
+        assertEquals("<!-- ku:7f3ka2mb status=verified -->", BlockIdCodec.format(verified));
+        // draft 是缺省值，不落盘
+        assertEquals("<!-- ku:7f3ka2mb -->", BlockIdCodec.format(BlockIdCodec.withStatus(verified, "draft")));
+        assertEquals("<!-- ku:7f3ka2mb -->", BlockIdCodec.format(BlockIdCodec.withStatus(verified, "垃圾值")));
+    }
+
+    @Test
+    public void statusChangeKeepsOtherAttributes() {
+        BlockIdCodec.IdLine line = BlockIdCodec.parse(
+                "<!-- ku:7f3ka2mb sensitivity=secret scope=\"Spark 3.3\" -->").orElseThrow();
+        assertEquals("<!-- ku:7f3ka2mb sensitivity=secret scope=\"Spark 3.3\" status=archived -->",
+                BlockIdCodec.format(BlockIdCodec.withStatus(line, "archived")));
+        // 反过来也成立：摘掉敏感标记不会顺手改掉状态
+        assertEquals("<!-- ku:7f3ka2mb scope=\"Spark 3.3\" status=archived -->",
+                BlockIdCodec.format(BlockIdCodec.withSecret(
+                        BlockIdCodec.withStatus(line, "archived"), false)));
     }
 }

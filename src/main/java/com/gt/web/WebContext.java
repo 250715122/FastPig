@@ -10,6 +10,8 @@ import com.gt.kb.Taxonomy;
 import com.gt.kb.TaxonomyGuesser;
 import com.gt.kb.id.BlockIdAssigner;
 import com.gt.kb.id.BlockSensitivity;
+import com.gt.kb.id.BlockStatus;
+import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockLocation;
@@ -56,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 /**
  * 网页端的业务层：所有读写都落到桌面端同一套核心上。
@@ -287,6 +290,29 @@ public final class WebContext implements AutoCloseable {
      * {@code IndexBlocks.of} 自然把那个块从索引里去掉，不需要额外的清理步骤。
      */
     public BlockDetail setBlockSensitivity(String blockId, boolean secret) {
+        return patchBlockIdLine(blockId, body -> BlockSensitivity.apply(body, blockId, secret));
+    }
+
+    /**
+     * 设一个知识块的治理状态（draft/verified/deprecated/archived）。
+     *
+     * 状态写在同一行块 ID 注释上，draft 是缺省值所以不落盘。deprecated 与 archived
+     * 立刻退出 AI 档位，archived 连人用档位也不给——生效不需要重建索引。
+     */
+    public BlockDetail setBlockStatus(String blockId, String status) {
+        String wanted = status == null ? "" : status.strip().toLowerCase(Locale.ROOT);
+        if (!BlockMeta.STATUSES.contains(wanted)) {
+            throw new WebException(400, "块状态只认 draft/verified/deprecated/archived，收到 " + status);
+        }
+        return patchBlockIdLine(blockId, body -> BlockStatus.apply(body, blockId, wanted));
+    }
+
+    /**
+     * 改一个块的 ID 行属性并落盘：敏感标记和状态标记走同一条路径。
+     *
+     * 空改动（正文一字未变）不保存、不索引，另一端不会因为一次点击多出一个版本号。
+     */
+    private BlockDetail patchBlockIdLine(String blockId, UnaryOperator<String> patch) {
         synchronized (writeLock) {
             KnowledgeBlock block = service.blockRepository().getBlock(blockId)
                     .orElseThrow(() -> new WebException(404, "知识块不存在: " + blockId));
@@ -299,9 +325,9 @@ public final class WebContext implements AutoCloseable {
             }
             String body = note.bodyMd == null ? "" : note.bodyMd;
             if (!BlockSensitivity.hasIdLine(body, blockId)) {
-                throw new WebException(409, "这个块还没有块 ID 行，先保存一次笔记补齐后再标记");
+                throw new WebException(409, "这个块还没有块 ID 行，先保存一次笔记补齐后再改");
             }
-            note.bodyMd = BlockSensitivity.apply(body, blockId, secret);
+            note.bodyMd = patch.apply(body);
             if (note.bodyMd.equals(body)) {
                 return block(blockId);
             }
@@ -366,11 +392,7 @@ public final class WebContext implements AutoCloseable {
             throw new WebException(400, "查询不能为空");
         }
         SearchProfile profile = "ai".equalsIgnoreCase(tier) ? SearchProfile.AI : SearchProfile.HUMAN;
-        SearchFilter base = SearchFilter.forProfile(profile);
-        SearchFilter filter = new SearchFilter(
-                setParam(params.get("domain")), setParam(params.get("topic")), setParam(params.get("type")),
-                base.statuses(), setParam(params.get("visibility")), setParam(params.get("layer")),
-                base.excludeStatuses(), base.excludeLayers());
+        SearchFilter filter = filterFor(profile, params);
 
         List<LuceneVectorSearchService.VectorSearchResult> raw = indexer.search(query.strip(), profile, filter);
         List<SearchHit> hits = new ArrayList<>(raw.size());
@@ -729,6 +751,28 @@ public final class WebContext implements AutoCloseable {
 
     private static String orEmpty(String s) {
         return s == null ? "" : s;
+    }
+
+    /**
+     * 档位默认过滤 + 请求参数 → 实际过滤条件。
+     *
+     * visibility 参数只能在档位白名单以内再收窄：缺省不填或填了档位不允许的值，都不许把
+     * 「本档位看不见」的内容放进来。之前这里直接用人家的参数，tier=ai 因此等于没过滤。
+     */
+    static SearchFilter filterFor(SearchProfile profile, Map<String, String> params) {
+        SearchFilter base = SearchFilter.forProfile(profile);
+        Set<String> allowed = base.visibilities();
+        Set<String> requested = setParam(params.get("visibility"));
+        // 空 include 集在 SearchFilter 里是「不限」，不是「什么都不给」，所以只在有白名单时才校验
+        if (!allowed.isEmpty() && !allowed.containsAll(requested)) {
+            throw new WebException(400, "tier=" + profile.name().toLowerCase(Locale.ROOT)
+                    + " 档位只允许 visibility=" + String.join("/", allowed)
+                    + "，收到 " + String.join("/", requested));
+        }
+        return new SearchFilter(
+                setParam(params.get("domain")), setParam(params.get("topic")), setParam(params.get("type")),
+                base.statuses(), requested.isEmpty() ? allowed : requested, setParam(params.get("layer")),
+                base.excludeStatuses(), base.excludeLayers());
     }
 
     private static Set<String> setParam(String value) {

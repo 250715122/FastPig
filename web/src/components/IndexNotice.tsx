@@ -15,8 +15,36 @@ export default function IndexNotice() {
   const reconnectIndex = useStore((s) => s.reconnectIndex)
   const [hiddenFor, setHiddenFor] = useState<string | null>(null)
 
-  if (!indexStatus || indexStatus.available || indexStatus.rebuilding) return null
+  if (!indexStatus || indexStatus.rebuilding) return null
+  const readOnly = indexStatus.readOnly === true
+  if (indexStatus.available && !readOnly) return null
   if (hiddenFor === indexStatus.message) return null
+
+  if (readOnly) {
+    return (
+      <div className="callout info index-notice" role="status">
+        <Icon name="alert" size={15} />
+        <div className="index-notice-main">
+          <b>检索走只读索引</b>
+          <div>
+            vector_index 的写锁在另一个进程（通常是桌面端 FastPig）手里。读本来就不需要写锁，所以精确、关键词、语义三路照常，
+            读的是对端最近一次已提交的索引；唯一的差别是这里保存的笔记暂时不进索引，等对端提交或退出后升回可写即可。
+          </div>
+        </div>
+        <button className="btn sm" onClick={() => void reconnectIndex()}>
+          <Icon name="refresh" size={12} /> 尝试升回可写
+        </button>
+        <button
+          className="icon-btn sm"
+          onClick={() => setHiddenFor(indexStatus.message)}
+          title="关闭提示（状态栏仍会标黄）"
+          aria-label="关闭提示"
+        >
+          <Icon name="x" size={13} />
+        </button>
+      </div>
+    )
+  }
 
   const locked = indexStatus.lockContended === true
   return (

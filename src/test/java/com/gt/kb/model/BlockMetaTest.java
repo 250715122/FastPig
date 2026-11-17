@@ -28,6 +28,17 @@ public class BlockMetaTest {
                 new BlockMeta("知识", BlockMeta.STATUS_VERIFIED, null, null, null, null).status());
     }
 
+    /** 拼错状态的人不该因此把知识永久藏起来，大小写也不该有区别。 */
+    @Test
+    public void statusNormalizesCaseAndTreatsUnknownAsDraft() {
+        assertEquals(BlockMeta.STATUS_DEPRECATED, BlockMeta.normalizeStatus("Deprecated"));
+        assertEquals(BlockMeta.STATUS_ARCHIVED, BlockMeta.normalizeStatus("  ARCHIVED  "));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockMeta.normalizeStatus("destoyed"));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockMeta.normalizeStatus(null));
+        assertEquals(4, BlockMeta.STATUSES.size());
+        assertEquals(BlockMeta.STATUS_DEPRECATED, new BlockMeta(null, "Deprecated", null, null, null, null).status());
+    }
+
     @Test
     public void sourcesAreDefensivelyCopied() {
         List<String> mutable = new ArrayList<>(List.of("ku_7f3ka2mb"));

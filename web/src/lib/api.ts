@@ -130,6 +130,8 @@ export const api = {
   block: (blockId: string) => request<BlockDetail>(`/api/blocks/${enc(blockId)}`),
   setBlockSensitivity: (blockId: string, secret: boolean) =>
     request<BlockDetail>(`/api/blocks/${enc(blockId)}/sensitivity?secret=${secret}`, { method: 'POST' }),
+  setBlockStatus: (blockId: string, status: string) =>
+    request<BlockDetail>(`/api/blocks/${enc(blockId)}/status?status=${enc(status)}`, { method: 'POST' }),
   tree: () => request<TreeSnapshot>('/api/tree'),
   taxonomy: () => request<Taxonomy>('/api/taxonomy'),
 

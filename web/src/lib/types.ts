@@ -191,6 +191,8 @@ export interface IndexStatus {
   available: boolean
   /** 起不来的原因是 vector_index 写锁被另一个进程（通常是桌面端）占用。 */
   lockContended?: boolean
+  /** 写锁在别的进程手里，但盘上有对端提交的索引：检索照常，本端不写索引。 */
+  readOnly?: boolean
   indexedCount: number
   schemaOutdated: boolean
   rebuilding: boolean

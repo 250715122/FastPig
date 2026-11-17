@@ -706,9 +706,17 @@ function SearchPanel() {
               value={filter.visibility}
               onChange={(e) => setSearchFilter({ visibility: e.target.value })}
               aria-label="可见性"
+              title={
+                tier === 'ai'
+                  ? 'AI 档位只返回「开放给 AI」的内容，这里只用于进一步收窄'
+                  : undefined
+              }
             >
-              <option value="">全部可见性</option>
-              {(taxonomy?.visibilities ?? []).map((t) => (
+              <option value="">{tier === 'ai' ? '开放给 AI（档位限定）' : '全部可见性'}</option>
+              {(tier === 'ai'
+                ? (taxonomy?.visibilities ?? []).filter((v) => v === 'ai')
+                : taxonomy?.visibilities ?? []
+              ).map((t) => (
                 <option key={t} value={t}>
                   {t}
                 </option>

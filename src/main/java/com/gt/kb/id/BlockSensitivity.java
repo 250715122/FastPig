@@ -29,7 +29,7 @@ public final class BlockSensitivity {
      */
     public static Map<String, Integer> secretIdLines(String bodyMd) {
         Map<String, Integer> out = new LinkedHashMap<>();
-        String[] lines = splitLines(bodyMd);
+        String[] lines = BlockIdLines.split(bodyMd);
         for (int i = 0; i < lines.length; i++) {
             Optional<BlockIdCodec.IdLine> id = BlockIdCodec.parse(lines[i]);
             if (id.isPresent() && BlockIdCodec.isSecret(id.get())) {
@@ -51,14 +51,7 @@ public final class BlockSensitivity {
 
     /** 这个块在正文里有没有 ID 行。没有的话标记无处可写，只能先保存一次补齐。 */
     public static boolean hasIdLine(String bodyMd, String blockId) {
-        String id = knowledgeId(blockId);
-        for (String line : splitLines(bodyMd)) {
-            Optional<BlockIdCodec.IdLine> parsed = BlockIdCodec.parse(line);
-            if (parsed.isPresent() && parsed.get().id().equals(id)) {
-                return true;
-            }
-        }
-        return false;
+        return BlockIdLines.has(bodyMd, blockId);
     }
 
     /**
@@ -67,32 +60,12 @@ public final class BlockSensitivity {
      * 已经是目标状态、或这个块没有 ID 行时原样返回，调用方用 {@link #hasIdLine} 区分两者。
      */
     public static String apply(String bodyMd, String blockId, boolean secret) {
-        String id = knowledgeId(blockId);
-        if (bodyMd == null || bodyMd.isEmpty() || !BlockIdCodec.isValidId(id)) {
-            return bodyMd;
-        }
-        BlockIdAssigner.Lines lines = BlockIdAssigner.Lines.of(bodyMd);
-        for (int i = 0; i < lines.text.size(); i++) {
-            Optional<BlockIdCodec.IdLine> parsed = BlockIdCodec.parse(lines.text.get(i));
-            if (!parsed.isPresent() || !parsed.get().id().equals(id)) {
-                continue;
-            }
-            if (BlockIdCodec.isSecret(parsed.get()) == secret) {
-                return bodyMd;
-            }
-            lines.set(i, BlockIdCodec.format(BlockIdCodec.withSecret(parsed.get(), secret)));
-            return lines.join();
-        }
-        return bodyMd;
+        return BlockIdLines.patch(bodyMd, blockId, line -> BlockIdCodec.withSecret(line, secret));
     }
 
     /** 索引子块 ID 归回所属知识块；不含 {@code #} 时就是自身。 */
     public static String knowledgeId(String blockId) {
-        if (blockId == null) {
-            return "";
-        }
-        int sep = blockId.indexOf('#');
-        return sep < 0 ? blockId : blockId.substring(0, sep);
+        return BlockIdLines.knowledgeId(blockId);
     }
 
     /**
@@ -111,9 +84,5 @@ public final class BlockSensitivity {
             }
         }
         return false;
-    }
-
-    private static String[] splitLines(String bodyMd) {
-        return bodyMd == null || bodyMd.isEmpty() ? new String[0] : bodyMd.split("\r\n|\r|\n", -1);
     }
 }

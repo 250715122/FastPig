@@ -119,6 +119,8 @@ public final class WebRoutes {
         router.post("/api/blocks/{blockId}/sensitivity", (ex, p) -> WebHttp.json(ex, 200,
                 ctx.setBlockSensitivity(p.get("blockId"),
                         !"false".equalsIgnoreCase(WebHttp.param(ex, "secret", "true")))));
+        router.post("/api/blocks/{blockId}/status", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.setBlockStatus(p.get("blockId"), WebHttp.param(ex, "status", ""))));
         router.get("/api/tree", (ex, p) -> WebHttp.json(ex, 200, ctx.tree()));
         router.get("/api/taxonomy", (ex, p) -> WebHttp.json(ex, 200, ctx.taxonomyDto()));
 

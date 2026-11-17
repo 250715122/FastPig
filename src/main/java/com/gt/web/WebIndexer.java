@@ -104,6 +104,14 @@ public final class WebIndexer implements AutoCloseable {
         }
         service.setBlockRepository(blockRepository);
 
+        if (service.isReadOnly()) {
+            // 只读端没有 writer，重建既做不了也没必要：盘上就是对端建好的那一份索引
+            state = "ready";
+            message = readOnlyMessage();
+            publishStatus();
+            announce();
+            return;
+        }
         if (service.getIndexedCount() == 0 || service.isSchemaOutdated()) {
             rebuild(notesDir);
         } else {
@@ -114,6 +122,11 @@ public final class WebIndexer implements AutoCloseable {
         }
     }
 
+    private static String readOnlyMessage() {
+        return "只读索引：写锁在另一个进程（通常是桌面端 FastPig）。三路检索照常读对端已提交的索引；"
+                + "本端保存的笔记暂不进索引，退出对端后点「重试接入」升回可写。";
+    }
+
     /**
      * 把混合检索三路的结论打到控制台。
      *
@@ -122,12 +135,16 @@ public final class WebIndexer implements AutoCloseable {
      */
     private void announce() {
         String line;
-        if (available()) {
+        if (service != null && service.isReadOnly()) {
+            line = "检索可用（只读索引）：vector_index 的写锁在另一个进程（通常是桌面端 FastPig），"
+                    + "这一端读的是对端最近一次提交的索引，精确/关键词/语义三路照常；"
+                    + "这里保存的笔记不会进索引，退出对端后点「重试接入」升回可写，不必重启本服务。";
+        } else if (available()) {
             line = "混合检索可用（精确/关键词/语义三路，" + service.getIndexedCount() + " 条索引）";
         } else if (service != null && service.isLockContended()) {
-            line = "混合检索不可用：vector_index 写锁被另一个进程占用，通常是桌面端 FastPig 还在跑。"
-                    + "三路共用这一份索引，锁拿不到就一起失效，笔记列表与顶栏 key 联想不受影响；"
-                    + "退出对端后点页面上的「重试接入」即可接上，不必重启本服务。";
+            line = "检索不可用：vector_index 写锁被另一个进程占用（通常是桌面端 FastPig），"
+                    + "且盘上还没有任何已提交的索引可只读打开——多半对端正在做第一次重建。"
+                    + "笔记列表与顶栏 key 联想不受影响；退出对端或等它建完后点「重试接入」即可接上，不必重启本服务。";
         } else {
             line = "混合检索不可用：" + message;
         }
@@ -148,6 +165,16 @@ public final class WebIndexer implements AutoCloseable {
             announce();
             return false;
         }
+        if (service.isReadOnly()) {
+            // 只读本来就能搜，重试只是为了把写锁拿回来；对端还活着就维持只读，检索不断
+            service.retryWritable();
+            service.setBlockRepository(blockRepository);
+            state = "ready";
+            message = service.isReadOnly() ? readOnlyMessage() : "索引就绪";
+            publishStatus();
+            announce();
+            return true;
+        }
         if (service.isAvailable()) {
             return true;
         }
@@ -156,7 +183,7 @@ public final class WebIndexer implements AutoCloseable {
             if (service.isAvailable()) {
                 service.setBlockRepository(blockRepository);
                 state = "ready";
-                message = "索引就绪";
+                message = service.isReadOnly() ? readOnlyMessage() : "索引就绪";
                 publishStatus();
                 announce();
                 return true;
@@ -189,6 +216,11 @@ public final class WebIndexer implements AutoCloseable {
             return false;
         }
         if (!ensureAvailable()) {
+            rebuilding.set(false);
+            return false;
+        }
+        if (service.isReadOnly()) {
+            // writer 不在这一端，重建既写不动，也不该把对端正在读的索引清空
             rebuilding.set(false);
             return false;
         }
@@ -298,6 +330,7 @@ public final class WebIndexer implements AutoCloseable {
         out.put("message", message);
         out.put("available", available());
         out.put("lockContended", service != null && service.isLockContended());
+        out.put("readOnly", service != null && service.isReadOnly());
         out.put("indexedCount", service == null ? 0 : service.getIndexedCount());
         out.put("schemaOutdated", service != null && service.isSchemaOutdated());
         out.put("rebuilding", rebuilding.get());

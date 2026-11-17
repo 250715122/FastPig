@@ -1,5 +1,7 @@
 package com.gt.kb.id;
 
+import com.gt.kb.model.BlockMeta;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -24,6 +26,9 @@ public final class BlockIdCodec {
     /** 块级敏感标记的属性名与「不进检索」取值，写在 ID 行上：{@code ku:7f3ka2mb sensitivity=secret}。 */
     public static final String ATTR_SENSITIVITY = "sensitivity";
     public static final String SENSITIVITY_SECRET = "secret";
+
+    /** 块状态属性，与敏感标记同一行书写：{@code ku:7f3ka2mb status=deprecated}。draft 是缺省值，不写属性。 */
+    public static final String ATTR_STATUS = "status";
 
     private static final Pattern ID_LINE = Pattern.compile(
             "^<!--\\s*ku:([a-z2-7]{8})((?:\\s+\\w+=(?:\"[^\"]*\"|\\S+))*)\\s*-->\\s*$");
@@ -86,6 +91,25 @@ public final class BlockIdCodec {
             attrs.put(ATTR_SENSITIVITY, SENSITIVITY_SECRET);
         } else {
             attrs.remove(ATTR_SENSITIVITY);
+        }
+        return new IdLine(line.id(), attrs);
+    }
+
+    /** ID 行上的块状态；没写、写空或写错都算 draft（见 {@link BlockMeta#normalizeStatus}）。 */
+    public static String statusOf(IdLine line) {
+        return line == null
+                ? BlockMeta.STATUS_DRAFT
+                : BlockMeta.normalizeStatus(line.attrs().get(ATTR_STATUS));
+    }
+
+    /** 设置块状态，其余属性原样保留；draft 是缺省值，摘掉属性而不是写一份冗余。 */
+    public static IdLine withStatus(IdLine line, String status) {
+        String normalized = BlockMeta.normalizeStatus(status);
+        Map<String, String> attrs = new LinkedHashMap<>(line.attrs());
+        if (BlockMeta.STATUS_DRAFT.equals(normalized)) {
+            attrs.remove(ATTR_STATUS);
+        } else {
+            attrs.put(ATTR_STATUS, normalized);
         }
         return new IdLine(line.id(), attrs);
     }

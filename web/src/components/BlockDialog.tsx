@@ -2,14 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { renderMarkdown, renderMermaidIn } from '../lib/markdown'
-import { byteLength } from '../lib/format'
-
-const STATUS: Record<string, { label: string; cls: string; icon: string }> = {
-  draft: { label: '草稿', cls: '', icon: 'edit' },
-  verified: { label: '已验证', cls: 'acid', icon: 'check' },
-  deprecated: { label: '已废弃', cls: 'amber', icon: 'alert' },
-  archived: { label: '已归档', cls: 'violet', icon: 'bookmark' },
-}
+import { BLOCK_STATUS, BLOCK_STATUS_ORDER, byteLength } from '../lib/format'
 
 export default function BlockDialog() {
   const block = useStore((s) => s.blockDetail)
@@ -20,6 +13,7 @@ export default function BlockDialog() {
   const requestJump = useStore((s) => s.requestJump)
   const openNote = useStore((s) => s.openNote)
   const toggleBlockSecret = useStore((s) => s.toggleBlockSecret)
+  const setBlockStatus = useStore((s) => s.setBlockStatus)
   const setViewMode = useStore((s) => s.setViewMode)
   const toast = useStore((s) => s.toast)
 
@@ -44,7 +38,7 @@ export default function BlockDialog() {
   if (!block) return null
 
   const close = () => setBlockDetail(null)
-  const status = STATUS[block.status ?? 'draft'] ?? STATUS.draft
+  const status = BLOCK_STATUS[block.status ?? 'draft'] ?? BLOCK_STATUS.draft
   const note = notes.find((n) => n.key === block.noteKey)
   const lines = block.body.split('\n').length
 
@@ -192,6 +186,29 @@ export default function BlockDialog() {
               <dt>文件</dt>
               <dd>{block.file ?? '—'}</dd>
             </dl>
+
+            {note?.encrypted ? null : (
+              <div className="row" style={{ gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                <span className="faint" style={{ fontSize: 12 }}>
+                  治理状态
+                </span>
+                <div className="seg">
+                  {BLOCK_STATUS_ORDER.map((v) => (
+                    <button
+                      key={v}
+                      className={(block.status ?? 'draft') === v ? 'on' : ''}
+                      title={BLOCK_STATUS[v].detail}
+                      onClick={() => void setBlockStatus(block.blockId, v)}
+                    >
+                      {BLOCK_STATUS[v].label}
+                    </button>
+                  ))}
+                </div>
+                <span className="faint" style={{ fontSize: 11.5 }}>
+                  {status.detail}
+                </span>
+              </div>
+            )}
 
             {block.secret ? (
               <div className="callout info">

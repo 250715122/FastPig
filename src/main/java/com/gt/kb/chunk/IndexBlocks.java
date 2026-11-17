@@ -2,6 +2,7 @@ package com.gt.kb.chunk;
 
 import com.gt.NoteDto;
 import com.gt.kb.id.BlockSensitivity;
+import com.gt.kb.id.BlockStatus;
 import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.text.IndexTextBuilder;
@@ -39,6 +40,7 @@ public final class IndexBlocks {
 
         // 标了敏感的块一个索引文档都不留；它的二次切分段（父ID#pN）也算在父块头上。
         Map<String, Integer> secret = BlockSensitivity.secretIdLines(note.bodyMd);
+        List<BlockStatus.Mark> restricted = BlockStatus.restrictedMarks(note.bodyMd);
         String desc = descOf(note);
         ChunkProfile profile = ChunkProfile.forNote(note.noteType, note.layer);
         DefaultChunker chunker = new DefaultChunker();
@@ -51,6 +53,7 @@ public final class IndexBlocks {
                 continue;
             }
             KnowledgeBlock doc = alignToParent(block, parents);
+            doc = withStatus(doc, effectiveStatus(doc, restricted));
             if (!IndexTextBuilder.build(doc).isEmpty()) {
                 out.add(doc);
             }
@@ -59,21 +62,62 @@ public final class IndexBlocks {
     }
 
     /**
-     * 剔掉敏感内容之后的正文，供 AI 档位命中笔记名文档时回源。
+     * 这个块最终对外呈现的治理状态：先用它自己 ID 行上的值，再看它的行范围里有没有盖住
+     * 别人标了受限的 ID 行。
+     *
+     * 后半个条件不是多余的——短块会被并进前一块（{@code DefaultChunker.mergeShort}），
+     * 那时被吞掉的块只剩 ID 行留在宿主块范围里，宿主块自己的 meta 却没有那个状态。
+     * 方向与敏感标记一致：宁可少给 AI 一块，不能把标了「已废弃」的内容当成有效知识喂出去。
+     *
+     * 笔记名文档代表整篇笔记，不认领任何一个块的状态，否则第一行恰好是个 ID 就会把它整个筛掉。
+     */
+    private static String effectiveStatus(KnowledgeBlock doc, List<BlockStatus.Mark> restricted) {
+        String own = doc.meta().status();
+        if (isNoteDoc(doc) || !BlockMeta.STATUS_DRAFT.equals(own) || restricted.isEmpty()) {
+            return own;
+        }
+        for (BlockStatus.Mark mark : restricted) {   // 已按限制强度从强到弱排，先命中的就是要的那个
+            if (mark.line() >= doc.startLine() && mark.line() <= doc.endLine()
+                    && !mark.id().equals(BlockSensitivity.knowledgeId(doc.id()))) {
+                return mark.status();
+            }
+        }
+        return own;
+    }
+
+    private static KnowledgeBlock withStatus(KnowledgeBlock block, String status) {
+        BlockMeta meta = block.meta();
+        if (meta.status().equals(status)) {
+            return block;
+        }
+        return new KnowledgeBlock(block.id(), block.noteKey(), block.title(), block.level(), block.path(),
+                block.body(), block.startLine(), block.endLine(), null,
+                new BlockMeta(meta.type(), status, meta.supersededBy(), meta.scope(),
+                        meta.sources(), meta.updatedAt()));
+    }
+
+    /**
+     * 不该给模型的那几段剔掉之后的正文，供 AI 档位命中笔记名文档时回源。
      *
      * 笔记名文档代表整篇笔记，命中它就等于把全文交给模型；「敏感块不进索引」拦不住这条路，
-     * 只能在取正文这一层再剔一次。排除判定与 {@link #of} 同一套，两边不会给出不同答案。
+     * 只能在取正文这一层再剔一次。状态同理：标了 deprecated/archived 的块不进 AI，
+     * 也不能借着全文回源这条路混进去。排除判定与 {@link #of} 共用
+     * {@link #effectiveStatus} 和 {@link BlockSensitivity#excludes}，两边不会给出不同答案。
      * 逐行剔除后按 LF 拼接，行号会前移——这份文本只交给模型，不回写文件。
      */
-    public static String withoutSecrets(String bodyMd, List<KnowledgeBlock> knowledgeBlocks) {
+    public static String bodyForAi(String bodyMd, List<KnowledgeBlock> knowledgeBlocks) {
         Map<String, Integer> secret = BlockSensitivity.secretIdLines(bodyMd);
-        if (secret.isEmpty()) {
+        List<BlockStatus.Mark> restricted = BlockStatus.restrictedMarks(bodyMd);
+        boolean hidesAny = !secret.isEmpty() || !restricted.isEmpty()
+                || knowledgeBlocks.stream().anyMatch(b -> BlockStatus.isRestricted(b.meta().status()));
+        if (!hidesAny) {
             return bodyMd;
         }
         String[] lines = bodyMd.split("\r\n|\r|\n", -1);
         boolean[] drop = new boolean[lines.length];
         for (KnowledgeBlock block : knowledgeBlocks) {
-            if (!BlockSensitivity.excludes(secret, block.id(), block.startLine(), block.endLine())) {
+            if (!BlockSensitivity.excludes(secret, block.id(), block.startLine(), block.endLine())
+                    && !BlockStatus.isRestricted(effectiveStatus(block, restricted))) {
                 continue;
             }
             for (int l = Math.max(1, block.startLine()); l <= Math.min(lines.length, block.endLine()); l++) {

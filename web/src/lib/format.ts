@@ -127,3 +127,24 @@ export const CHANNEL_CLASS: Record<string, string> = {
   BM25: 'ch-bm25',
   VECTOR: 'ch-vector',
 }
+
+/** 块治理状态的固定顺序，与后端 BlockMeta 的四个值一一对应。 */
+export const BLOCK_STATUS_ORDER = ['draft', 'verified', 'deprecated', 'archived']
+
+/** detail 说的是「改完检索会怎样」，标记完用户最关心的就是这一句。 */
+export const BLOCK_STATUS: Record<string, { label: string; cls: string; icon: string; detail: string }> = {
+  draft: { label: '草稿', cls: '', icon: 'edit', detail: '未治理，照常进检索和 AI 档位。' },
+  verified: { label: '已验证', cls: 'acid', icon: 'check', detail: '确认仍然有效，照常进检索和 AI 档位。' },
+  deprecated: {
+    label: '已废弃',
+    cls: 'amber',
+    icon: 'alert',
+    detail: '人用档位按降权系数压它的排名，AI 档位不再返回这个块。',
+  },
+  archived: {
+    label: '已归档',
+    cls: 'violet',
+    icon: 'bookmark',
+    detail: '两档检索都不再返回这个块，正文照旧留在笔记里。',
+  },
+}

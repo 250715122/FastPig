@@ -1,5 +1,6 @@
 package com.gt.kb.chunk;
 
+import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.KnowledgeBlock;
 import org.junit.jupiter.api.Test;
 
@@ -303,5 +304,34 @@ public class DefaultChunkerTest {
     @Test
     public void fittingBlocksAreIndexedAsThemselves() {
         assertEquals(chunk("h1.md"), chunkForIndex("h1.md", DEFAULT));
+    }
+
+    /** 块状态是治理字段，必须从 ID 行一路带到 BlockMeta，否则检索过滤永远命中 0 块。 */
+    @Test
+    public void idLineStatusLandsInBlockMeta() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n\n# 账号\n"
+                + "<!-- ku:bbbb3333 status=deprecated -->\n\n旧口令。\n";
+        List<KnowledgeBlock> blocks = chunker.chunk("demo", DESC, body, DEFAULT);
+
+        assertEquals(2, blocks.size(), blocks.toString());
+        assertEquals(BlockMeta.STATUS_DRAFT, blocks.get(0).meta().status());
+        assertEquals(BlockMeta.STATUS_DEPRECATED, blocks.get(1).meta().status(), blocks.get(1).toString());
+        assertEquals(BlockMeta.EMPTY, blocks.get(0).meta(), "没治理过的块仍是 EMPTY");
+    }
+
+    /** 二次切分段只是同一块的分片，状态跟着所属知识块走；认不出的值不能把块永久藏起来。 */
+    @Test
+    public void indexPartsInheritParentStatusAndUnknownValueFallsBackToDraft() {
+        String longBody = "调整 JVM 内存参数。".repeat(40);
+        String body = "# 部署\n<!-- ku:aaaa2222 status=archived -->\n\n" + longBody + "\n";
+        List<KnowledgeBlock> parts = chunker.chunkForIndex("demo", DESC, body, SMALL);
+
+        assertTrue(parts.size() > 1, "长块应被切成多段: " + parts.size());
+        assertTrue(parts.stream().allMatch(p -> BlockMeta.STATUS_ARCHIVED.equals(p.meta().status())),
+                parts.toString());
+
+        List<KnowledgeBlock> typo = chunker.chunk("demo", DESC,
+                "# 部署\n<!-- ku:aaaa2222 status=destoyed -->\n\n先装包。\n", DEFAULT);
+        assertEquals(BlockMeta.STATUS_DRAFT, typo.get(0).meta().status());
     }
 }

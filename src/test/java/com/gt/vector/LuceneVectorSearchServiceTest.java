@@ -1,6 +1,8 @@
 package com.gt.vector;
 
+import com.gt.AppConfig;
 import com.gt.NoteDto;
+import com.gt.config.ConfigKeys;
 import com.gt.kb.chunk.IndexBlocks;
 import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.KnowledgeBlock;
@@ -123,14 +125,16 @@ class LuceneVectorSearchServiceTest {
     // ==================== 双端并发抢写锁 ====================
 
     @Test
-    @DisplayName("索引目录被另一个进程占着时认得出抢锁失败，原因说人话")
+    @DisplayName("抢不到写锁且盘上还没有任何提交时只读也开不起来，退回原来的抢锁报错")
     void contendedWriteLockIsNamed() {
         // 桌面端和网页端指向同一个 vector_index，Lucene 只让一个开 IndexWriter。
         // 晚起的那个必须知道自己是「没锁」而不是「索引空」，否则使用者只会觉得搜索变笨了。
+        // 这里 setUp 建的是空索引，对端一次提交都没有，只读没有快照可开。
         LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
         later.initialize(indexDir);
         try {
             assertFalse(later.isAvailable());
+            assertFalse(later.isReadOnly());
             assertTrue(later.isLockContended(), later.getErrorMessage());
             assertTrue(later.getErrorMessage().contains("写锁"), later.getErrorMessage());
         } finally {
@@ -150,11 +154,120 @@ class LuceneVectorSearchServiceTest {
         later.initialize(indexDir);
         try {
             assertTrue(later.isAvailable(), later.getErrorMessage());
+            assertFalse(later.isReadOnly());
             assertFalse(later.isLockContended());
             assertNull(later.getErrorMessage());
         } finally {
             later.close();
         }
+    }
+
+    @Test
+    @DisplayName("对端已提交索引时抢不到写锁的一端以只读接入，三路检索照常出结果")
+    void readOnlyFallbackKeepsSearchWorking() {
+        NoteDto n = note("mysql", NOTE);
+        List<KnowledgeBlock> blocks = IndexBlocks.of(n);
+        svc.indexNote(n, blocks);
+
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        later.initialize(indexDir);
+        try {
+            assertTrue(later.isAvailable(), later.getErrorMessage());
+            assertTrue(later.isReadOnly());
+            assertNull(later.getErrorMessage());
+            assertEquals(blocks.size(), later.getIndexedCount());
+            assertTrue(later.search("元空间 MetaspaceSize", 10).stream()
+                            .anyMatch(r -> "mysql".equals(r.noteKey)),
+                    "只读端读不到对端提交的索引: " + later.search("元空间 MetaspaceSize", 10));
+        } finally {
+            later.close();
+        }
+    }
+
+    @Test
+    @DisplayName("只读端写索引是空操作，既不落盘也不影响写入端那一份")
+    void readOnlyWritesAreNoOps() {
+        NoteDto peer = note("mysql", NOTE);
+        svc.indexNote(peer, IndexBlocks.of(peer));
+
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        later.initialize(indexDir);
+        try {
+            assertTrue(later.isReadOnly(), later.getErrorMessage());
+            int before = later.getIndexedCount();
+
+            NoteDto own = note("docker", DOCKER);
+            later.indexNote(own, IndexBlocks.of(own));
+            later.removeNoteIndex("mysql");
+            later.clearAll();
+
+            assertEquals(before, later.getIndexedCount());
+            assertEquals(before, svc.getIndexedCount());
+            assertTrue(svc.getIndexedBlocks("docker").isEmpty(), "只读端不该把笔记写进对端的索引");
+        } finally {
+            later.close();
+        }
+    }
+
+    @Test
+    @DisplayName("只读端按节流刷新 reader，能看见对端后续提交的笔记")
+    void readOnlySeesLaterPeerCommits() {
+        // 只读端没有 writer，没人调 refreshReader，靠 search 里的节流重开才能跟上对端的 commit。
+        AppConfig.getInstance().set(ConfigKeys.INDEX_READONLY_REFRESH_MS, "0");
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        try {
+            NoteDto peer = note("mysql", NOTE);
+            List<KnowledgeBlock> peerBlocks = IndexBlocks.of(peer);
+            svc.indexNote(peer, peerBlocks);
+
+            later.initialize(indexDir);
+            assertTrue(later.isReadOnly(), later.getErrorMessage());
+            assertEquals(peerBlocks.size(), later.getIndexedCount());
+            assertFalse(keysOf(later.search("docker run", 10)).contains("docker"));
+
+            NoteDto added = note("docker", DOCKER);
+            List<KnowledgeBlock> addedBlocks = IndexBlocks.of(added);
+            svc.indexNote(added, addedBlocks);
+
+            // 刷新挂在 search 上，所以先验结果再验数量；KNN 总会返回最近邻，看的是「有没有 docker」
+            assertTrue(keysOf(later.search("docker run", 10)).contains("docker"),
+                    "对端提交后只读端仍看不见: " + later.search("docker run", 10));
+            assertEquals(peerBlocks.size() + addedBlocks.size(), later.getIndexedCount());
+        } finally {
+            later.close();
+            AppConfig.getInstance().set(ConfigKeys.INDEX_READONLY_REFRESH_MS, null);
+        }
+    }
+
+    @Test
+    @DisplayName("对端退出后 retryWritable 升回可写，本端保存重新进索引")
+    void retryWritableUpgradesToWriter() {
+        NoteDto peer = note("mysql", NOTE);
+        svc.indexNote(peer, IndexBlocks.of(peer));
+
+        LuceneVectorSearchService later = new LuceneVectorSearchService(embedder);
+        later.initialize(indexDir);
+        assertTrue(later.isReadOnly(), later.getErrorMessage());
+
+        svc.close();
+        later.retryWritable();
+        try {
+            assertTrue(later.isAvailable(), later.getErrorMessage());
+            assertFalse(later.isReadOnly());
+            assertFalse(later.isLockContended());
+            assertNull(later.getErrorMessage());
+
+            NoteDto own = note("docker", DOCKER);
+            later.indexNote(own, IndexBlocks.of(own));
+            assertFalse(later.getIndexedBlocks("docker").isEmpty(), "升回可写后仍然写不进索引");
+        } finally {
+            later.close();
+        }
+    }
+
+    /** 命中结果里的笔记 key 集合，用于断言「看得见/看不见某篇」。 */
+    private static List<String> keysOf(List<VectorSearchResult> results) {
+        return results.stream().map(r -> r.noteKey).distinct().toList();
     }
 
     // ==================== 写入与差量 ====================
@@ -273,6 +386,46 @@ class LuceneVectorSearchServiceTest {
             assertTrue(after.get(b.id()).noteMeta().endsWith(NoteDto.VISIBILITY_HUMAN),
                     after.get(b.id()).noteMeta());
         }
+    }
+
+    /**
+     * 状态只写在 ID 行上，正文一个字没动，content_hash 也就不变。
+     * 差异判断若只看内容，标了 deprecated 的块会带着旧过滤字段一直留在索引里，改状态等于没改。
+     */
+    @Test
+    @DisplayName("只改块状态、正文不动，也要重算那一个块并刷新过滤字段")
+    void statusOnlyChangeForcesReIndex() {
+        String migrated = """
+                # 内存调优
+                <!-- ku:aaaa2222 -->
+
+                先看整体占用。
+
+                ## 堆外内存
+                <!-- ku:bbbb3333 -->
+
+                查看 DirectByteBuffer。
+
+                ## 元空间
+                <!-- ku:cccc4444 -->
+
+                调整 MetaspaceSize。
+                """;
+        NoteDto n = note("mysql", migrated);
+        List<KnowledgeBlock> blocks = IndexBlocks.of(n);
+        svc.indexNote(n, blocks);
+        Map<String, BlockState> before = svc.getIndexedBlocks("mysql");
+        embedder.embedded.clear();
+
+        n.bodyMd = migrated.replace("<!-- ku:cccc4444 -->", "<!-- ku:cccc4444 status=deprecated -->");
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        assertEquals(1, embedder.embedded.size(), embedder.embedded.toString());
+        Map<String, BlockState> after = svc.getIndexedBlocks("mysql");
+        assertEquals(BlockMeta.STATUS_DEPRECATED, after.get("ku_cccc4444").status());
+        assertEquals(BlockMeta.STATUS_DRAFT, after.get("ku_bbbb3333").status(), "其余块不该被牵连");
+        assertEquals(before.get("ku_cccc4444").contentHash(), after.get("ku_cccc4444").contentHash(),
+                "正文没变，hash 不该跟着变");
     }
 
     @Test
@@ -452,6 +605,51 @@ class LuceneVectorSearchServiceTest {
                     .filter(r -> r.blockId.isEmpty()).findFirst().orElseThrow();
             assertFalse(noteHit.content.contains("hunter7"), noteHit.content);
             assertTrue(noteHit.content.contains("先装包"), "不该牵连同篇的别的段: " + noteHit.content);
+        }
+    }
+
+    // ==================== 块状态退出 AI 档位 ====================
+
+    @Test
+    @DisplayName("标了废弃的块退出 AI 档位，人档位降权后仍能看到")
+    void deprecatedBlockLeavesAiProfile() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖、端口与日志目录。".repeat(30)
+                + "\n\n# 旧集群\n<!-- ku:bbbb3333 -->\n\n" + "旧集群地址是 10.0.0.7，已经下线。".repeat(30) + "\n";
+        String marked = body.replace("<!-- ku:bbbb3333 -->", "<!-- ku:bbbb3333 status=deprecated -->");
+
+        NoteDto n = note("mysql", body);
+        n.id = UUID.randomUUID().toString();
+        n.visibility = NoteDto.VISIBILITY_AI;
+        NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        // 基线：没标状态时 AI 档位确实搜得到这段，下面的断言才不是空转
+        assertTrue(svc.search("10.0.0.7 旧集群下线", 10, SearchProfile.AI, SearchFilter.forProfile(SearchProfile.AI))
+                .stream().anyMatch(r -> "ku_bbbb3333".equals(r.blockId)), "基线没立住");
+
+        n.bodyMd = marked;
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        List<VectorSearchResult> aiHits = svc.search("10.0.0.7 旧集群下线", 10, SearchProfile.AI,
+                SearchFilter.forProfile(SearchProfile.AI));
+        assertTrue(aiHits.stream().noneMatch(r -> "ku_bbbb3333".equals(r.blockId)), "AI 档位漏出了废弃块: " + aiHits);
+
+        List<VectorSearchResult> humanHits = svc.search("10.0.0.7 旧集群下线", 10, SearchProfile.HUMAN,
+                SearchFilter.forProfile(SearchProfile.HUMAN));
+        assertTrue(humanHits.stream().anyMatch(r -> "ku_bbbb3333".equals(r.blockId)),
+                "废弃不等于删除，人档位应当还能查到: " + humanHits);
+
+        // 命中笔记名文档等于命中整篇，全文回源这条路绕开了块过滤，必须按状态再剔一次
+        BlockCatalog catalog = new BlockCatalog(tempDir.resolve("kb.db").toString());
+        try (SingleFileBlockRepository repo = new SingleFileBlockRepository(storage, catalog)) {
+            svc.setBlockRepository(repo);
+            VectorSearchResult noteHit = svc.search("mysql", 10, SearchProfile.AI,
+                    SearchFilter.forProfile(SearchProfile.AI)).stream()
+                    .filter(r -> r.blockId.isEmpty()).findFirst().orElseThrow();
+            assertFalse(noteHit.content.contains("10.0.0.7"), noteHit.content);
+            assertTrue(noteHit.content.contains("先装包"), "不该牵连同篇的别的块: " + noteHit.content);
         }
     }
 
