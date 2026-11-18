@@ -11,6 +11,7 @@ import com.gt.kb.TaxonomyGuesser;
 import com.gt.kb.chunk.ChunkProfile;
 import com.gt.kb.chunk.DefaultChunker;
 import com.gt.kb.chunk.IndexBlocks;
+import com.gt.kb.govern.AiWriteGrants;
 import com.gt.kb.id.BlockAuthor;
 import com.gt.kb.id.BlockIdAssigner;
 import com.gt.kb.id.BlockIdCodec;
@@ -32,8 +33,11 @@ import com.gt.vector.LuceneVectorSearchService;
 import com.gt.web.WebDtos.AcceptOutcome;
 import com.gt.web.WebDtos.AiBlock;
 import com.gt.web.WebDtos.AiBlockRef;
+import com.gt.web.WebDtos.AiGrantView;
 import com.gt.web.WebDtos.AiTopic;
 import com.gt.web.WebDtos.AiTopics;
+import com.gt.web.WebDtos.AiWriteOutcome;
+import com.gt.web.WebDtos.AiWritePolicy;
 import com.gt.web.WebDtos.AssetOutcome;
 import com.gt.web.WebDtos.BlockDetail;
 import com.gt.web.WebDtos.ConfigItem;
@@ -97,6 +101,7 @@ public final class WebContext implements AutoCloseable {
     private final SearchLog searchLog;
     private final WebAuth auth = new WebAuth();
     private final AiInbox inbox;
+    private final AiWriteGrants grants;
     private final Object writeLock = new Object();
     private final long startedAt = System.currentTimeMillis();
 
@@ -112,6 +117,7 @@ public final class WebContext implements AutoCloseable {
         this.indexer = new WebIndexer(events, service.blockRepository());
         this.searchLog = new SearchLog(baseDir.resolve("searchlog.db").toString());
         this.inbox = new AiInbox(baseDir);
+        this.grants = new AiWriteGrants(storage.getNotesDir());
         DbSyncService.getInstance().setNoteService(service);
     }
 
@@ -313,11 +319,13 @@ public final class WebContext implements AutoCloseable {
         BlockLocation loc = service.blockRepository().locate(block.parentBlockId()).orElse(null);
         NoteDto note = service.loadByKey(block.noteKey());
         String body = note == null || note.bodyMd == null ? "" : note.bodyMd;
+        String author = BlockAuthor.of(body, block.id());
         return new BlockDetail(block.id(), block.noteKey(), block.title(), block.level(), block.path(),
                 block.body(), block.startLine(), block.endLine(), block.meta().status(),
                 loc == null ? null : baseDir.relativize(loc.file()).toString().replace('\\', '/'),
                 loc == null ? 0 : loc.startLine(), loc == null ? 0 : loc.endLine(),
-                BlockSensitivity.isSecret(body, blockId));
+                BlockSensitivity.isSecret(body, blockId), author,
+                note != null && canWrite(note, block.id(), author));
     }
 
     /**
@@ -540,7 +548,8 @@ public final class WebContext implements AutoCloseable {
                 block.body(), block.meta().status(), BlockAuthor.of(body, block.id()),
                 block.startLine(), block.endLine(),
                 NoteDto.orDefault(note.domain, NoteDto.DEFAULT_DOMAIN),
-                NoteDto.orDefault(note.topic, NoteDto.DEFAULT_TOPIC), note.updatedAt);
+                NoteDto.orDefault(note.topic, NoteDto.DEFAULT_TOPIC), note.updatedAt,
+                canWrite(note, block.id(), BlockAuthor.of(body, block.id())));
     }
 
     /** 一篇笔记里 AI 可见的块清单，不含正文。 */
@@ -550,8 +559,9 @@ public final class WebContext implements AutoCloseable {
         List<AiBlockRef> out = new ArrayList<>();
         for (KnowledgeBlock b : service.blockRepository().listBlocks(noteKey)) {
             if (IndexBlocks.visibleToAi(b, body)) {
-                out.add(new AiBlockRef(b.id(), b.title(), b.path(), b.meta().status(),
-                        BlockAuthor.of(body, b.id()), b.startLine(), b.endLine()));
+                String author = BlockAuthor.of(body, b.id());
+                out.add(new AiBlockRef(b.id(), b.title(), b.path(), b.meta().status(), author,
+                        b.startLine(), b.endLine(), canWrite(note, b.id(), author)));
             }
         }
         return out;
@@ -630,6 +640,308 @@ public final class WebContext implements AutoCloseable {
         }
     }
 
+    // ==================== 归属与写入授权 ====================
+
+    /**
+     * 这一块 AI 能不能直接改：自己沉淀的块（{@code author=ai}）自己能维护；人写的块默认只读，
+     * 要么人点名授权（整篇或单块），要么显式打开 {@code kb.ai.write.human} 总开关。
+     * 可见性是另一道门，先过 {@link #aiNote}/{@link #aiBlock} 才轮到这里。
+     */
+    private boolean canWrite(NoteDto note, String blockId, String author) {
+        AppConfig cfg = AppConfig.getInstance();
+        if (!cfg.getBoolean(ConfigKeys.MCP_WRITE_ENABLED)) {
+            return false;
+        }
+        if (BlockIdCodec.AUTHOR_AI.equals(author)) {
+            return cfg.getBoolean(ConfigKeys.KB_AI_WRITE_AI_OWN);
+        }
+        if (cfg.getBoolean(ConfigKeys.KB_AI_WRITE_HUMAN)) {
+            return true;
+        }
+        return grantsEnabled() && (grants.allowsBlock(blockId) || grants.allowsNote(note.key));
+    }
+
+    private static boolean grantsEnabled() {
+        return AppConfig.getInstance().getBoolean(ConfigKeys.KB_AI_GRANTS_ENABLED);
+    }
+
+    /** 没补 ID 的块拿的是临时 ID，agent 传进来该是 400 而不是 500。 */
+    private static String normalizeBlockId(String id) {
+        try {
+            return BlockIdCodec.normalize(id);
+        } catch (IllegalArgumentException e) {
+            throw new WebException(400, e.getMessage());
+        }
+    }
+
+    /** 授权落在知识块上：二次切分段没有自己的 ID 行，改写也只能整块改，授给 #pN 永远匹配不上。 */
+    private static String grantBlockId(String id) {
+        return BlockSensitivity.knowledgeId(normalizeBlockId(id));
+    }
+
+    private void requireAiWrite(NoteDto note, String blockId, String author) {
+        requireWriteEnabled();
+        if (canWrite(note, blockId, author)) {
+            return;
+        }
+        if (BlockIdCodec.AUTHOR_AI.equals(author)) {
+            throw new WebException(403, "AI 直接改写自己创建的块已关闭（kb.ai.write.ai.own=false）");
+        }
+        throw new WebException(403, "人工创建的知识默认只读：要 AI 直接改，请在 AI 面板授权笔记 "
+                + note.key + " 或块 " + blockId + "；否则用 kb_propose_block 提议，由人采纳");
+    }
+
+    /**
+     * AI 直接改写一个块的正文（标题可选一并改）。
+     *
+     * 只动这一块：标题行与 ID 行原样保留，ID 行上的 author/status/sensitivity 是这块的身份与治理状态，
+     * 重写正文不该把它们抹掉。落盘走与人编辑同一条保存路径，版本号、块目录、差量索引都照常。
+     */
+    public AiWriteOutcome aiUpdateBlock(String actor, String blockId, String title, String body) {
+        synchronized (writeLock) {
+            String id = normalizeBlockId(blockId);
+            if (id.indexOf('#') >= 0) {
+                throw new WebException(400, "索引子块不能直接改写，请用所属知识块 ID: " + id);
+            }
+            AiBlock visible = aiBlock(id);
+            NoteDto note = aiNote(visible.noteKey());
+            requireAiWrite(note, visible.blockId(), visible.author());
+            String text = note.bodyMd == null ? "" : note.bodyMd;
+            if (!BlockSensitivity.hasIdLine(text, visible.blockId())) {
+                throw new WebException(409, "这块还没有 ID 行，改写保不住块身份：请先在桌面端保存一次补齐 ID");
+            }
+            String newBody = body == null ? "" : body.strip();
+            if (newBody.isEmpty()) {
+                throw new WebException(400, "正文不能为空");
+            }
+            requireWriteSize(newBody);
+            KnowledgeBlock block = service.blockRepository().getBlock(visible.blockId())
+                    .orElseThrow(() -> new WebException(404, "知识块不存在: " + visible.blockId()));
+            note.bodyMd = replaceBlockText(text, block, title, newBody);
+            note.updatedAt = System.currentTimeMillis();
+            service.save(note);
+            indexer.indexNote(note);
+            events.publish("notes", Map.of("reason", "saved", "key", note.key, "version", note.version));
+            events.publish("ai", Map.of("reason", "updated", "blockId", visible.blockId(), "actor", actor == null ? "" : actor));
+            logger.info("[AI] 直接改写块 {} → {} v{} actor={}", visible.blockId(), note.key, note.version, actor);
+            return writeOutcome(note.key, visible.blockId(), note.version,
+                    "已改写 " + visible.blockId() + "（" + note.key + " v" + note.version + "）");
+        }
+    }
+
+    /**
+     * AI 直接追加一个新块（{@code author=ai}、draft）。
+     *
+     * 默认不开放：往人写的笔记里塞内容要人点头，所以没授权时返回 403 并指回提议通道，
+     * 而不是悄悄改成提议——agent 需要知道自己这次到底写没写进去。
+     */
+    public AiWriteOutcome aiAppendBlock(String actor, String noteKey, String domain, String topic,
+                                        String title, String body, String scope, List<String> sources) {
+        synchronized (writeLock) {
+            requireWriteEnabled();
+            NoteDto target;
+            if (noteKey != null && !noteKey.isBlank()) {
+                target = aiNote(noteKey);
+            } else {
+                NoteDto suggested = suggestTarget(domain, topic);
+                if (suggested == null) {
+                    throw new WebException(409, "没找到合适的目标笔记，请指定 noteKey");
+                }
+                target = aiNote(suggested.key);
+            }
+            boolean direct = AppConfig.getInstance().getBoolean(ConfigKeys.KB_AI_APPEND_DIRECT)
+                    || (grantsEnabled() && grants.allowsNote(target.key));
+            if (!direct) {
+                throw new WebException(403, "笔记 " + target.key + " 未开放 AI 直接追加：请在 AI 面板授权这篇，"
+                        + "或改用 kb_propose_block 进人工审核队列");
+            }
+            if (title == null || title.isBlank()) {
+                throw new WebException(400, "缺少标题");
+            }
+            if (title.length() > AiInbox.maxTitle()) {
+                throw new WebException(400, "标题过长（上限 " + AiInbox.maxTitle() + " 字）");
+            }
+            String newBody = body == null ? "" : body.strip();
+            if (newBody.isEmpty()) {
+                throw new WebException(400, "正文不能为空");
+            }
+            requireWriteSize(newBody);
+            String blockId = AppConfig.getInstance().getBoolean(ConfigKeys.KB_ID_AUTO_ASSIGN)
+                    ? freshBlockId(target) : null;
+            AiInbox.Proposal content = new AiInbox.Proposal(null, System.currentTimeMillis(), actor,
+                    target.key, domain, topic, title.strip(), newBody, scope,
+                    sources == null ? List.of() : sources);
+            target.bodyMd = appendSection(target, content, blockId);
+            target.updatedAt = System.currentTimeMillis();
+            service.save(target);
+            indexer.indexNote(target);
+            events.publish("notes", Map.of("reason", "saved", "key", target.key, "version", target.version));
+            events.publish("ai", Map.of("reason", "appended", "key", target.key, "actor", actor == null ? "" : actor));
+            logger.info("[AI] 直接追加块 {} → {} v{} actor={}", blockId, target.key, target.version, actor);
+            return writeOutcome(target.key, blockId, target.version,
+                    "已追加到 " + target.key + (blockId == null ? "（未补块 ID）" : "，块 " + blockId));
+        }
+    }
+
+    /**
+     * 落盘成功不等于检索立刻能看到：stdio 进程与抢锁失败的网页端都是只读接入索引，
+     * {@code indexNote} 会被跳过。这时如实回报，否则 agent 以为改完就能搜到，下一步检索不到又改一遍。
+     */
+    private AiWriteOutcome writeOutcome(String noteKey, String blockId, int version, String message) {
+        if (!indexer.isReadOnly()) {
+            return new AiWriteOutcome(noteKey, blockId, version, "written", message);
+        }
+        return new AiWriteOutcome(noteKey, blockId, version, "written-index-pending",
+                message + "；本进程只读接入索引，改动已落盘，检索要等持锁端（桌面端/网页端）更新索引后才变");
+    }
+
+    private static void requireWriteSize(String body) {
+        int max = AppConfig.getInstance().getInt(ConfigKeys.KB_AI_WRITE_MAX_CHARS);
+        if (body.length() > max) {
+            throw new WebException(400, "正文过长（上限 " + max + " 字），请拆成几块");
+        }
+    }
+
+    /**
+     * 换掉一个块的正文，保留标题行与 ID 行。
+     *
+     * 行号口径与 {@link KnowledgeBlock} 一致（正文内 1 基，含标题行）。跨度里必须恰好一条 ID 行：
+     * 短块会被并进前一块（{@code DefaultChunker.mergeShort}），那时一个跨度里躺着好几块的身份，
+     * 整段替换等于把别的块 ID 一起抹掉，所以这种块拒绝直接改写。
+     */
+    private static String replaceBlockText(String text, KnowledgeBlock block, String title, String body) {
+        String[] lines = text.split("\r\n|\r|\n", -1);
+        int from = block.startLine() - 1;
+        int to = block.endLine() - 1;
+        if (from < 0 || to >= lines.length || to < from) {
+            throw new WebException(409, "块行号与当前正文对不上，请重新取块后再改");
+        }
+        int idAt = -1;
+        int idCount = 0;
+        for (int i = from; i <= to; i++) {
+            if (BlockIdCodec.parse(lines[i]).isPresent()) {
+                idCount++;
+                idAt = i;
+            }
+        }
+        if (idCount != 1) {
+            throw new WebException(409, "这一块由多个短块合并而成（跨度里有 " + idCount
+                    + " 条 ID 行），直接改写会动到别的块身份：请先在桌面端把它拆开");
+        }
+        List<String> out = new ArrayList<>(Arrays.asList(lines).subList(0, from));
+        List<String> head = new ArrayList<>(Arrays.asList(lines).subList(from, idAt));
+        if (title != null && !title.isBlank()) {
+            String clean = title.replaceAll("^#+\\s*", "").replaceAll("\\s+", " ").strip();
+            for (int i = head.size() - 1; i >= 0; i--) {
+                java.util.regex.Matcher m = HEADING.matcher(head.get(i));
+                if (m.matches()) {
+                    head.set(i, m.group(1) + " " + clean);
+                    break;
+                }
+            }
+        }
+        out.addAll(head);
+        out.add(lines[idAt]);
+        out.add("");
+        out.addAll(Arrays.asList(body.split("\r\n|\r|\n", -1)));
+        out.addAll(Arrays.asList(lines).subList(to + 1, lines.length));
+        return String.join("\n", out);
+    }
+
+    private static final java.util.regex.Pattern HEADING = java.util.regex.Pattern.compile("^(#{1,6})\\s+.*$");
+
+    /**
+     * AI 写入权限的全貌，agent 与面板共用：不必靠试错摸边界。
+     * 授权清单只列 AI 当前看得见的目标——把一篇 human 笔记的授权报给 agent，
+     * 等于从授权清单里泄露「这里还有你看不到的东西」。人看全量走 {@link #aiGrants()}。
+     */
+    public AiWritePolicy aiWritePolicy() {
+        AppConfig cfg = AppConfig.getInstance();
+        List<AiGrantView> visible = new ArrayList<>();
+        for (AiGrantView g : aiGrants()) {
+            if (!g.expired() && grantTargetVisible(g)) {
+                visible.add(g);
+            }
+        }
+        return new AiWritePolicy(
+                cfg.getBoolean(ConfigKeys.MCP_WRITE_ENABLED),
+                cfg.getBoolean(ConfigKeys.KB_AI_WRITE_AI_OWN),
+                cfg.getBoolean(ConfigKeys.KB_AI_WRITE_HUMAN),
+                cfg.getBoolean(ConfigKeys.KB_AI_APPEND_DIRECT),
+                cfg.getBoolean(ConfigKeys.KB_AI_GRANTS_ENABLED),
+                cfg.getInt(ConfigKeys.KB_AI_GRANT_TTL_DAYS),
+                cfg.getInt(ConfigKeys.KB_AI_WRITE_MAX_CHARS),
+                visible);
+    }
+
+    private boolean grantTargetVisible(AiGrantView g) {
+        if (AiWriteGrants.KIND_NOTE.equals(g.kind())) {
+            return isAiVisible(service.loadByKey(g.target()));
+        }
+        return service.blockRepository().getBlock(g.target()).map(b -> {
+            NoteDto note = service.loadByKey(b.noteKey());
+            String body = note == null || note.bodyMd == null ? "" : note.bodyMd;
+            return isAiVisible(note) && IndexBlocks.visibleToAi(b, body);
+        }).orElse(false);
+    }
+
+    public List<AiGrantView> aiGrants() {
+        long now = System.currentTimeMillis();
+        List<AiGrantView> out = new ArrayList<>();
+        for (AiWriteGrants.Grant g : grants.list()) {
+            out.add(new AiGrantView(g.kind(), g.target(), grantDesc(g), g.by(), g.at(), g.until(),
+                    g.reason(), g.expired(now)));
+        }
+        return out;
+    }
+
+    private String grantDesc(AiWriteGrants.Grant g) {
+        if (AiWriteGrants.KIND_NOTE.equals(g.kind())) {
+            NoteDto note = service.loadByKey(g.target());
+            return note == null ? "" : IndexBlocks.descOf(note);
+        }
+        return service.blockRepository().getBlock(g.target()).map(KnowledgeBlock::title).orElse("");
+    }
+
+    /**
+     * 人授予 AI 直接写入权限。目标必须存在，否则授权清单里会攒下指向空气的条目。
+     * 不要求目标当前 AI 可见：可见性与写权限是两件事，人可以先授权再开放可见性。
+     */
+    public AiGrantView grantAiWrite(String kind, String target, String reason, Integer days) {
+        String k = AiWriteGrants.KIND_BLOCK.equals(kind) ? AiWriteGrants.KIND_BLOCK : AiWriteGrants.KIND_NOTE;
+        String t = k.equals(AiWriteGrants.KIND_BLOCK) ? grantBlockId(target)
+                : (target == null ? "" : target.strip());
+        if (t.isEmpty()) {
+            throw new WebException(400, "缺少授权目标");
+        }
+        if (k.equals(AiWriteGrants.KIND_NOTE)) {
+            NoteDto note = service.loadByKey(t);
+            if (note == null || note.deleted) {
+                throw new WebException(404, "笔记不存在: " + t);
+            }
+        } else if (service.blockRepository().getBlock(t).isEmpty()) {
+            throw new WebException(404, "知识块不存在: " + t);
+        }
+        int ttl = days == null ? AppConfig.getInstance().getInt(ConfigKeys.KB_AI_GRANT_TTL_DAYS) : days;
+        if (ttl < 0) {
+            throw new WebException(400, "有效天数不能为负");
+        }
+        AiWriteGrants.Grant g = grants.grant(k, t, SearchLog.ACTOR_HUMAN, reason, ttl);
+        events.publish("ai", Map.of("reason", "granted", "kind", k, "target", t));
+        return new AiGrantView(g.kind(), g.target(), grantDesc(g), g.by(), g.at(), g.until(), g.reason(), false);
+    }
+
+    public OkResponse revokeAiWrite(String kind, String target) {
+        String k = AiWriteGrants.KIND_BLOCK.equals(kind) ? AiWriteGrants.KIND_BLOCK : AiWriteGrants.KIND_NOTE;
+        String t = k.equals(AiWriteGrants.KIND_BLOCK) ? grantBlockId(target)
+                : (target == null ? "" : target.strip());
+        if (!grants.revoke(k, t)) {
+            throw new WebException(404, "没有这条授权: " + k + " " + t);
+        }
+        events.publish("ai", Map.of("reason", "revoked", "kind", k, "target", t));
+        return new OkResponse(true, "已撤销 " + t + " 的 AI 写入授权");
+    }
+
     private NoteDto aiNote(String key) {
         NoteDto note = key == null ? null : service.loadByKey(key);
         if (!isAiVisible(note)) {
@@ -672,6 +984,7 @@ public final class WebContext implements AutoCloseable {
         out.put("aiNoteCount", topics.noteCount());
         out.put("aiBlockCount", topics.blockCount());
         out.put("inboxFile", inbox.file().toString());
+        out.put("writePolicy", aiWritePolicy());
         return out;
     }
 
@@ -806,10 +1119,14 @@ public final class WebContext implements AutoCloseable {
 
     /** 该主题下最近更新的、开放给 AI 的 curated 笔记；没有就退到「待分类」，再没有就交给人指定。 */
     private NoteDto suggestTarget(AiInbox.Proposal p) {
-        String domain = p.domain() == null ? NoteDto.DEFAULT_DOMAIN : p.domain();
-        String topic = p.topic() == null ? NoteDto.DEFAULT_TOPIC : p.topic();
-        NoteDto found = newestCurated(domain, topic);
-        if (found == null && (!NoteDto.DEFAULT_DOMAIN.equals(domain) || !NoteDto.DEFAULT_TOPIC.equals(topic))) {
+        return suggestTarget(p.domain(), p.topic());
+    }
+
+    private NoteDto suggestTarget(String domain, String topic) {
+        String d = domain == null || domain.isBlank() ? NoteDto.DEFAULT_DOMAIN : domain.strip();
+        String t = topic == null || topic.isBlank() ? NoteDto.DEFAULT_TOPIC : topic.strip();
+        NoteDto found = newestCurated(d, t);
+        if (found == null && (!NoteDto.DEFAULT_DOMAIN.equals(d) || !NoteDto.DEFAULT_TOPIC.equals(t))) {
             found = newestCurated(NoteDto.DEFAULT_DOMAIN, NoteDto.DEFAULT_TOPIC);
         }
         return found;

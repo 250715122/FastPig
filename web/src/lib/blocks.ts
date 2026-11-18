@@ -66,6 +66,9 @@ export function localBlockDetail(b: BlockSummary, all: BlockSummary[], detail: N
     status: null,
     // 私密笔记整篇都不建索引，块级敏感标记在这种笔记上没有对象，本地切分也就没有它可读
     secret: false,
+    // 本地切分拿不到服务端的归属与授权判断；私密笔记 AI 本来就看不见，按只读显示
+    author: '',
+    aiWritable: false,
     file: `notes/${b.noteKey}/note.md`,
     fileStartLine: b.startLine + 2,
     fileEndLine: b.endLine + 2,

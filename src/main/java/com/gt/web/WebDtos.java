@@ -85,11 +85,14 @@ public final class WebDtos {
     public record SaveOutcome(NoteDetail note, BlockIdAssigner.Result ids, boolean created) {
     }
 
-    /** {@code secret} 为真表示这个块标了敏感：三路检索都搜不到它，也不会进 AI 档位的正文。 */
+    /**
+     * {@code secret} 为真表示这个块标了敏感：三路检索都搜不到它，也不会进 AI 档位的正文。
+     * {@code author} 空串表示人写的，{@code ai} 表示 AI 沉淀的；{@code aiWritable} 是 AI 当前能不能直接改它。
+     */
     public record BlockDetail(String blockId, String noteKey, String title, int level,
                               List<String> path, String body, int startLine, int endLine,
                               String status, String file, int fileStartLine, int fileEndLine,
-                              boolean secret) {
+                              boolean secret, String author, boolean aiWritable) {
     }
 
     public record Suggestion(String key, String desc, String domain, String topic,
@@ -151,17 +154,17 @@ public final class WebDtos {
     // ==================== AI 作用域 ====================
 
     /**
-     * 给 agent 的块：不带文件路径、行号偏移与敏感标记。
-     * 那些是人的编辑器跳转用的，agent 拿到只会多一条推测目录结构的路。
+     * 给 agent 的块：面包屑与正文内行号（不是文件路径），不带敏感标记。
+     * {@code writable} 是服务端按归属与授权算出的结论，agent 不必自己猜能不能改这一块。
      */
     public record AiBlock(String blockId, String noteKey, String noteDesc, String title, List<String> path,
                           String body, String status, String author, int startLine, int endLine,
-                          String domain, String topic, long updatedAt) {
+                          String domain, String topic, long updatedAt, boolean writable) {
     }
 
     /** 块清单里的一项，不含正文。 */
     public record AiBlockRef(String blockId, String title, List<String> path, String status, String author,
-                             int startLine, int endLine) {
+                             int startLine, int endLine, boolean writable) {
     }
 
     /** 一个主题下 AI 可见的笔记数与块数；human/private 笔记不计入，免得从数量上泄露存在性。 */
@@ -176,6 +179,34 @@ public final class WebDtos {
     }
 
     public record AcceptOutcome(String noteKey, String blockId, int version, String message) {
+    }
+
+    /** AI 写入的结果：state=written 已落盘，pending 进了人工审核队列。 */
+    public record AiWriteOutcome(String noteKey, String blockId, int version, String state, String message) {
+    }
+
+    /** 一条写入授权；desc 是笔记描述或块标题，供面板显示。until=0 表示永久。 */
+    public record AiGrantView(String kind, String target, String desc, String by, long at, long until,
+                              String reason, boolean expired) {
+    }
+
+    /** AI 写入权限的全貌：开关 + 授权清单。agent 与面板共用，避免靠试错摸权限边界。 */
+    public record AiWritePolicy(boolean writeEnabled, boolean aiOwnWritable, boolean humanAllWritable,
+                                boolean appendDirect, boolean grantsEnabled, int grantTtlDays, int maxChars,
+                                List<AiGrantView> grants) {
+    }
+
+    /** AI 直接改写一个块的请求体；title 可空表示不改标题。 */
+    public record AiUpdateRequest(String title, String body) {
+    }
+
+    /** AI 直接追加新块的请求体；noteKey 可空表示按 domain/topic 找落点。 */
+    public record AiAppendRequest(String domain, String topic, String title, String body,
+                                  String scope, List<String> sources) {
+    }
+
+    /** 人授予/撤销 AI 写入权限的请求体；days 可空表示用配置里的默认有效期。 */
+    public record AiGrantRequest(String kind, String target, String reason, Integer days) {
     }
 
     /** 带 HTTP 状态码的业务异常，路由层统一转成 {"error": …}。 */

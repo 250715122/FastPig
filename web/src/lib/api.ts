@@ -1,6 +1,7 @@
 import type {
   AcceptOutcome,
   AiFeedback,
+  AiGrantView,
   AiOverview,
   AssetOutcome,
   AuthStatus,
@@ -176,4 +177,17 @@ export const api = {
     request<{ ok: boolean; message: string }>(`/api/ai/proposals/${enc(id)}/reject`, { method: 'POST' }),
   aiFeedback: (limit = 100, verdict = '') =>
     request<AiFeedback[]>(`/api/ai/feedback?limit=${limit}${verdict ? `&verdict=${enc(verdict)}` : ''}`),
+
+  // 授权刻意不放在 /api/ai/ 下：agent 令牌的白名单只覆盖那个前缀，不能给自己发权限。
+  aiGrants: () => request<AiGrantView[]>('/api/kb/ai-grants'),
+  aiGrant: (kind: 'note' | 'block', target: string, reason = '', days?: number) =>
+    request<AiGrantView>('/api/kb/ai-grants', {
+      method: 'POST',
+      body: JSON.stringify({ kind, target, reason, days: days ?? null }),
+    }),
+  aiRevoke: (kind: 'note' | 'block', target: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/kb/ai-grants?kind=${enc(kind)}&target=${enc(target)}`,
+      { method: 'DELETE' },
+    ),
 }

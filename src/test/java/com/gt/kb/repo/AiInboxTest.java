@@ -1,5 +1,7 @@
 package com.gt.kb.repo;
 
+import com.gt.AppConfig;
+import com.gt.config.ConfigKeys;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -135,10 +137,40 @@ class AiInboxTest {
         assertThrows(IllegalArgumentException.class, () -> inbox.add("ai:x", null, null, null, " ", "正文", null, null));
         assertThrows(IllegalArgumentException.class, () -> inbox.add("ai:x", null, null, null, "标题", " ", null, null));
         assertThrows(IllegalArgumentException.class,
-                () -> inbox.add("ai:x", null, null, null, "标".repeat(AiInbox.MAX_TITLE + 1), "正文", null, null));
+                () -> inbox.add("ai:x", null, null, null, "标".repeat(AiInbox.maxTitle() + 1), "正文", null, null));
         assertThrows(IllegalArgumentException.class,
-                () -> inbox.add("ai:x", null, null, null, "标题", "正".repeat(AiInbox.MAX_BODY + 1), null, null));
+                () -> inbox.add("ai:x", null, null, null, "标题", "正".repeat(AiInbox.maxBody() + 1), null, null));
         assertEquals(List.of(), inbox.list(), "被拒的提议不该留下半行");
+    }
+
+    @Test
+    @DisplayName("三个上限都读配置：调小之后立刻按新值拒收，不用重启")
+    void limitsComeFromConfig() {
+        AiInbox inbox = inbox();
+        AppConfig cfg = AppConfig.getInstance();
+        try {
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_TITLE, "20");
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_BODY, "200");
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_PENDING, "1");
+            assertEquals(20, AiInbox.maxTitle());
+            assertEquals(200, AiInbox.maxBody());
+            assertEquals(1, AiInbox.maxPending());
+
+            IllegalArgumentException title = assertThrows(IllegalArgumentException.class,
+                    () -> inbox.add("ai:x", null, null, null, "标".repeat(21), "正文", null, null));
+            assertTrue(title.getMessage().contains("20"), title.getMessage());
+            IllegalArgumentException body = assertThrows(IllegalArgumentException.class,
+                    () -> inbox.add("ai:x", null, null, null, "标题", "正".repeat(201), null, null));
+            assertTrue(body.getMessage().contains("200"), body.getMessage());
+
+            add(inbox, "第一条");
+            IllegalStateException full = assertThrows(IllegalStateException.class, () -> add(inbox, "第二条"));
+            assertTrue(full.getMessage().contains("1"), full.getMessage());
+        } finally {
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_TITLE, null);
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_BODY, null);
+            cfg.set(ConfigKeys.KB_AI_INBOX_MAX_PENDING, null);
+        }
     }
 
     @Test
@@ -146,15 +178,15 @@ class AiInboxTest {
     void refusesWhenQueueIsFull() throws Exception {
         AiInbox inbox = inbox();
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < AiInbox.MAX_PENDING; i++) {
+        for (int i = 0; i < AiInbox.maxPending(); i++) {
             sb.append("{\"id\":\"p_").append(String.format("%08d", i)).append("\",\"ts\":").append(i)
                     .append(",\"actor\":\"ai:x\",\"title\":\"t").append(i).append("\",\"body\":\"b\"}\n");
         }
         Files.writeString(inbox.file(), sb.toString(), StandardCharsets.UTF_8);
-        assertEquals(AiInbox.MAX_PENDING, inbox.list().size());
+        assertEquals(AiInbox.maxPending(), inbox.list().size());
 
         IllegalStateException e = assertThrows(IllegalStateException.class, () -> add(inbox, "第二百〇一条"));
-        assertTrue(e.getMessage().contains(String.valueOf(AiInbox.MAX_PENDING)), e.getMessage());
+        assertTrue(e.getMessage().contains(String.valueOf(AiInbox.maxPending())), e.getMessage());
     }
 
     @Test

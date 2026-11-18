@@ -99,9 +99,9 @@ public final class WebMain {
             }
             if (path.startsWith("/api/")) {
                 if (ctx.auth().isAgent(ex)) {
-                    // 令牌是只读身份：审核采纳这类动作属于人，agent 连自己的提议都不能自己批
-                    if (!"GET".equalsIgnoreCase(ex.getRequestMethod()) || !agentReadable(path)) {
-                        WebHttp.error(ex, 403, "agent 令牌只能读 /api/ai/ 下的检索与块接口");
+                    // 令牌能读 AI 作用域、能写授权范围内的块；审核采纳与发授权属于人，agent 不能自己批自己
+                    if (!agentAllowed(ex.getRequestMethod(), path)) {
+                        WebHttp.error(ex, 403, "agent 令牌只能访问 /api/ai/ 下的检索、读取与授权范围内的写入");
                         return;
                     }
                 } else if (!PUBLIC_API.contains(path) && !ctx.auth().isAuthenticated(ex)) {
@@ -119,15 +119,29 @@ public final class WebMain {
         }
     }
 
-    /** agent 令牌能走的只读接口，逐个列出来而不是放开整个 /api/ai/ 前缀。 */
-    private static boolean agentReadable(String path) {
-        if (path.equals("/api/ai/search") || path.equals("/api/ai/topics")) {
-            return true;
+    /**
+     * agent 令牌能走的接口，逐个列出来而不是放开整个 /api/ai/ 前缀。
+     * 写入只开两条（改块正文、追加块），能不能真写由服务端的归属与授权判定；
+     * 采纳提议、授予/撤销授权这些「人的决定」不在清单里，令牌拿到也进不来。
+     */
+    private static boolean agentAllowed(String method, String path) {
+        if ("GET".equalsIgnoreCase(method)) {
+            if (path.equals("/api/ai/search") || path.equals("/api/ai/topics")
+                    || path.equals("/api/ai/write-policy")) {
+                return true;
+            }
+            if (path.startsWith("/api/ai/blocks/")) {
+                return true;
+            }
+            return path.startsWith("/api/ai/notes/") && path.endsWith("/blocks");
         }
-        if (path.startsWith("/api/ai/blocks/")) {
-            return true;
+        if ("POST".equalsIgnoreCase(method)) {
+            if (path.startsWith("/api/ai/blocks/") && path.endsWith("/body")) {
+                return true;
+            }
+            return path.startsWith("/api/ai/notes/") && path.endsWith("/blocks");
         }
-        return path.startsWith("/api/ai/notes/") && path.endsWith("/blocks");
+        return false;
     }
 
     private static final class Options {

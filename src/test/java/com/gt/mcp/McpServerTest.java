@@ -129,16 +129,19 @@ class McpServerTest {
     }
 
     @Test
-    @DisplayName("写入开关关着时只露四件只读工具，开了才多出提议与反馈")
+    @DisplayName("写入开关关着时只露四件只读工具加一件权限自述，开了才多出写入四件")
     void writeToolsAppearOnlyWhenEnabled() {
         List<String> readOnly = toolNames(call("tools/list", null).getAsJsonObject("result"));
-        assertEquals(List.of("kb_search", "kb_get_block", "kb_list_topics", "kb_list_blocks"), readOnly);
+        assertEquals(List.of("kb_search", "kb_get_block", "kb_list_topics", "kb_list_blocks", "kb_write_policy"),
+                readOnly);
 
         AppConfig.getInstance().set(ConfigKeys.MCP_WRITE_ENABLED, "true");
         List<String> writable = toolNames(call("tools/list", null).getAsJsonObject("result"));
-        assertEquals(readOnly.size() + 2, writable.size(), writable.toString());
+        assertEquals(readOnly.size() + 4, writable.size(), writable.toString());
         assertTrue(writable.contains("kb_propose_block"));
         assertTrue(writable.contains("kb_feedback"));
+        assertTrue(writable.contains("kb_update_block"));
+        assertTrue(writable.contains("kb_append_block"));
     }
 
     @Test

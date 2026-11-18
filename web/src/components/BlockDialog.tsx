@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { useStore } from '../lib/store'
 import { Icon } from './Icons'
+import { api } from '../lib/api'
 import { renderMarkdown, renderMermaidIn } from '../lib/markdown'
 import { BLOCK_STATUS, BLOCK_STATUS_ORDER, byteLength } from '../lib/format'
 
@@ -19,6 +20,8 @@ export default function BlockDialog() {
 
   const [mode, setMode] = useState<'source' | 'render'>('render')
   const [copied, setCopied] = useState<string | null>(null)
+  const [blockGranted, setBlockGranted] = useState(false)
+  const [aiBusy, setAiBusy] = useState(false)
   const renderRef = useRef<HTMLDivElement>(null)
 
   const html = useMemo(
@@ -33,6 +36,24 @@ export default function BlockDialog() {
   useEffect(() => {
     setMode('render')
     setCopied(null)
+  }, [block?.blockId])
+
+  // 授权落在知识块上，二次切分段要归回父块才比得上；总开关全开时清单里并没有这一条。
+  useEffect(() => {
+    const id = block?.blockId.split('#')[0]
+    if (!id) return
+    let alive = true
+    api
+      .aiGrants()
+      .then((gs) => {
+        if (alive) setBlockGranted(gs.some((g) => g.kind === 'block' && g.target === id && !g.expired))
+      })
+      .catch(() => {
+        if (alive) setBlockGranted(false)
+      })
+    return () => {
+      alive = false
+    }
   }, [block?.blockId])
 
   if (!block) return null
@@ -56,6 +77,25 @@ export default function BlockDialog() {
     setViewMode('split')
     requestJump(block.startLine + 1, 0, block.endLine + 1)
     close()
+  }
+
+  const toggleAiWrite = async () => {
+    setAiBusy(true)
+    try {
+      if (blockGranted) {
+        const out = await api.aiRevoke('block', block.blockId)
+        toast({ kind: 'info', text: out.message })
+      } else {
+        const g = await api.aiGrant('block', block.blockId, '在块详情里点名授权')
+        toast({ kind: 'success', text: `已授权 AI 直接改 ${g.target}` })
+      }
+      setBlockGranted(!blockGranted)
+      setBlockDetail(await api.block(block.blockId))
+    } catch (e) {
+      toast({ kind: 'error', text: blockGranted ? '撤销授权失败' : '授权失败', detail: String(e) })
+    } finally {
+      setAiBusy(false)
+    }
   }
 
   const onRenderClick = (e: MouseEvent<HTMLDivElement>) => {
@@ -84,6 +124,15 @@ export default function BlockDialog() {
             <Icon name={status.icon} size={11} />
             {status.label}
           </span>
+          <span className={`badge ${block.author === 'ai' ? 'violet' : ''}`}>
+            {block.author === 'ai' ? 'AI 沉淀' : '人工'}
+          </span>
+          {block.aiWritable ? (
+            <span className="badge acid">
+              <Icon name="key" size={11} />
+              AI 可改
+            </span>
+          ) : null}
           {block.secret ? (
             <span className="badge private">
               <Icon name="shield" size={11} />
@@ -207,6 +256,41 @@ export default function BlockDialog() {
                 <span className="faint" style={{ fontSize: 11.5 }}>
                   {status.detail}
                 </span>
+              </div>
+            )}
+
+            {note?.encrypted ? null : (
+              <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                <span className="faint" style={{ fontSize: 12 }}>
+                  AI 直接改写
+                </span>
+                <span className={`badge ${block.aiWritable ? 'acid' : ''}`}>
+                  {block.aiWritable ? '允许' : '只读'}
+                </span>
+                <span className="faint" style={{ fontSize: 11.5 }}>
+                  {block.author === 'ai'
+                    ? 'AI 沉淀的块，它自己能维护（kb.ai.write.ai.own）'
+                    : blockGranted
+                      ? '人写的块，已点名授权给 AI'
+                      : block.aiWritable
+                        ? '人写的块，kb.ai.write.human 总开关全开'
+                        : '人写的块默认只读，授权后 AI 才能直接改'}
+                </span>
+                {block.author === 'ai' ? null : (
+                  <button
+                    className="btn ghost sm"
+                    disabled={aiBusy || (block.aiWritable && !blockGranted)}
+                    title={
+                      block.aiWritable && !blockGranted
+                        ? '当前是总开关放行的，没有单块授权可撤；要收回请关掉 kb.ai.write.human'
+                        : undefined
+                    }
+                    onClick={() => void toggleAiWrite()}
+                  >
+                    <Icon name="key" size={13} />
+                    {blockGranted ? '撤销这一块授权' : '授权 AI 改这一块'}
+                  </button>
+                )}
               </div>
             )}
 

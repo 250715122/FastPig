@@ -23,11 +23,12 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * MCP 工具清单与实现：只读四件 + 写入两件（写入默认关闭）。
+ * MCP 工具清单与实现：只读四件 + 权限自述一件 + 写入四件（写入默认关闭）。
  *
  * 全部转调 {@link WebContext} 的 AI 作用域方法，与 {@code /api/ai/*} 同一套判定，
  * 因此「检索搜不到的块，按 ID 也取不到」这条性质对两条入口同时成立。
- * 这里不提供修改/删除已有块的工具：AI 只能提议，采纳由人做。
+ * 写权限按归属分：AI 自己沉淀的块（author=ai）它能直接改；人写的块默认只读，
+ * 要么人点名授权，要么走 kb_propose_block 让人采纳。删除块不给工具——那属于人的决定。
  */
 public final class McpTools {
 
@@ -65,14 +66,20 @@ public final class McpTools {
                 "列出分类词表，以及每个主题下 AI 可见的笔记数与块数。用来判断某个方向有没有沉淀。",
                 props(), List.of()));
         out.add(tool("kb_list_blocks",
-                "列出一篇笔记里 AI 可见的块标题清单（不含正文），再用 kb_get_block 取需要的那块。",
+                "列出一篇笔记里 AI 可见的块标题清单（不含正文），再用 kb_get_block 取需要的那块。"
+                        + "每项的 writable 表示你能否直接改这一块。",
                 props(prop("noteKey", "string", "笔记的快捷命令，如 mysql")),
                 List.of("noteKey")));
+        out.add(tool("kb_write_policy",
+                "查自己当前的写入权限：总开关、能否改自己创建的块、能否改人工块、能否直接追加，"
+                        + "以及人点名授权的笔记与块清单。改之前先查这个，不要靠试错摸边界。",
+                props(), List.of()));
         if (writeEnabled()) {
             out.add(tool("kb_propose_block",
                     "提议沉淀一块新知识：进人工审核队列，不会直接写进笔记。"
                             + "只在结论已被本次会话验证、且值得长期留下时提议；不要提议口令、密钥、"
-                            + "账号等敏感内容。人采纳后块以 draft + author=ai 落盘。",
+                            + "账号等敏感内容。人采纳后块以 draft + author=ai 落盘。"
+                            + "人工创建的笔记默认只读，往那里沉淀知识就用这个工具。",
                     props(prop("title", "string", "块标题，会成为笔记里的一个新块（标题级别随这篇笔记的主切分级）"),
                             prop("body", "string", "块正文，Markdown"),
                             prop("noteKey", "string", "目标笔记的快捷命令；留空则按 domain/topic 找落点"),
@@ -80,6 +87,26 @@ public final class McpTools {
                             prop("topic", "string", "二级分类"),
                             prop("scope", "string", "适用范围，如 生产 MySQL 8.0"),
                             prop("sources", "array", "来源清单（文档链接、命令输出、会话结论）")),
+                    List.of("title", "body")));
+            out.add(tool("kb_update_block",
+                    "直接改写一个已有块的正文（可选一并改标题）。只对你自己创建的块（author=ai）"
+                            + "或人点名授权过的块/笔记有效；人工块未授权会返回 403，那时改用 kb_propose_block。"
+                            + "块 ID、状态、敏感标记都原样保留，不要把它们写进正文。",
+                    props(prop("id", "string", "块 ID，ku_7f3ka2mb 或 ku:7f3ka2mb"),
+                            prop("body", "string", "新的块正文，Markdown（整块替换，不是追加）"),
+                            prop("title", "string", "可选：新标题，标题级别保持不变")),
+                    List.of("id", "body")));
+            out.add(tool("kb_append_block",
+                    "直接追加一个新块（author=ai、draft），不进审核队列。"
+                            + "只在目标笔记被授权、或服务端开了 kb.ai.append.direct 时可用；"
+                            + "否则返回 403，改用 kb_propose_block。",
+                    props(prop("title", "string", "块标题"),
+                            prop("body", "string", "块正文，Markdown"),
+                            prop("noteKey", "string", "目标笔记的快捷命令；留空则按 domain/topic 找落点"),
+                            prop("domain", "string", "一级分类"),
+                            prop("topic", "string", "二级分类"),
+                            prop("scope", "string", "适用范围"),
+                            prop("sources", "array", "来源清单")),
                     List.of("title", "body")));
             out.add(tool("kb_feedback",
                     "对某个块反馈：useful 有用 / wrong 内容是错的 / outdated 已过时。"
@@ -100,7 +127,10 @@ public final class McpTools {
                 case "kb_get_block" -> getBlock(args);
                 case "kb_list_topics" -> GSON.toJson(ctx.aiTopics());
                 case "kb_list_blocks" -> listBlocks(args);
+                case "kb_write_policy" -> GSON.toJson(ctx.aiWritePolicy());
                 case "kb_propose_block" -> propose(args);
+                case "kb_update_block" -> updateBlock(args);
+                case "kb_append_block" -> appendBlock(args);
                 case "kb_feedback" -> feedback(args);
                 default -> throw new WebException(404, "未知工具: " + name);
             });
@@ -162,6 +192,7 @@ public final class McpTools {
         out.put("path", b.path());
         out.put("status", b.status());
         out.put("author", b.author());
+        out.put("writable", b.writable());
         out.put("domain", b.domain());
         out.put("topic", b.topic());
         out.put("updatedAt", b.updatedAt());
@@ -182,6 +213,7 @@ public final class McpTools {
             m.put("path", b.path());
             m.put("status", b.status());
             m.put("author", b.author());
+            m.put("writable", b.writable());
             m.put("startLine", b.startLine());
             m.put("endLine", b.endLine());
             out.add(m);
@@ -194,6 +226,16 @@ public final class McpTools {
                 str(args, "title"), str(args, "body"), str(args, "scope"), strings(args, "sources"));
         return GSON.toJson(Map.of("proposalId", p.id(), "state", "pending",
                 "message", "已进人工审核队列，人采纳后才会写进笔记"));
+    }
+
+    private String updateBlock(JsonObject args) {
+        return GSON.toJson(ctx.aiUpdateBlock(actor.get(), normalizeId(str(args, "id")),
+                str(args, "title"), str(args, "body")));
+    }
+
+    private String appendBlock(JsonObject args) {
+        return GSON.toJson(ctx.aiAppendBlock(actor.get(), str(args, "noteKey"), str(args, "domain"), str(args, "topic"),
+                str(args, "title"), str(args, "body"), str(args, "scope"), strings(args, "sources")));
     }
 
     private String feedback(JsonObject args) {
@@ -215,22 +257,11 @@ public final class McpTools {
      * 这里只校验前半截，免得 MCP 与 /api/ai/* 对同一个 ID 给出不同答案。
      */
     static String normalizeId(String id) {
-        if (id == null || id.isBlank()) {
-            throw new WebException(400, "缺少块 ID");
+        try {
+            return BlockIdCodec.normalize(id);
+        } catch (IllegalArgumentException e) {
+            throw new WebException(400, e.getMessage());
         }
-        String v = id.strip();
-        int sep = v.indexOf('#');
-        String head = sep < 0 ? v : v.substring(0, sep);
-        String tail = sep < 0 ? "" : v.substring(sep);
-        if (head.startsWith(BlockIdCodec.FILE_PREFIX)) {
-            head = BlockIdCodec.MODEL_PREFIX + head.substring(BlockIdCodec.FILE_PREFIX.length());
-        } else if (!head.startsWith(BlockIdCodec.MODEL_PREFIX) && head.length() == BlockIdCodec.ID_LENGTH) {
-            head = BlockIdCodec.MODEL_PREFIX + head;
-        }
-        if (!BlockIdCodec.isValidId(head)) {
-            throw new WebException(400, "块 ID 不合法: " + id);
-        }
-        return head + tail;
     }
 
     static String citeOf(String blockId) {

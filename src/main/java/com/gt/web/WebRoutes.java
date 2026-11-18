@@ -4,6 +4,9 @@ import com.gt.AppConfig;
 import com.gt.config.ConfigKeys;
 import com.gt.kb.repo.SearchLog;
 import com.gt.mcp.McpServer;
+import com.gt.web.WebDtos.AiAppendRequest;
+import com.gt.web.WebDtos.AiGrantRequest;
+import com.gt.web.WebDtos.AiUpdateRequest;
 import com.gt.web.WebDtos.ConfigRequest;
 import com.gt.web.WebDtos.LoginRequest;
 import com.gt.web.WebDtos.OkResponse;
@@ -129,6 +132,15 @@ public final class WebRoutes {
         router.get("/api/tree", (ex, p) -> WebHttp.json(ex, 200, ctx.tree()));
         router.get("/api/taxonomy", (ex, p) -> WebHttp.json(ex, 200, ctx.taxonomyDto()));
 
+        // ===== AI 写入授权（只给登录会话：agent 不能给自己发权限，所以刻意不放在 /api/ai/ 下） =====
+        router.get("/api/kb/ai-grants", (ex, p) -> WebHttp.json(ex, 200, ctx.aiGrants()));
+        router.post("/api/kb/ai-grants", (ex, p) -> {
+            AiGrantRequest req = WebHttp.bodyAs(ex, AiGrantRequest.class);
+            WebHttp.json(ex, 200, ctx.grantAiWrite(req.kind(), req.target(), req.reason(), req.days()));
+        });
+        router.delete("/api/kb/ai-grants", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.revokeAiWrite(WebHttp.param(ex, "kind", "note"), WebHttp.param(ex, "target", ""))));
+
         // ===== 检索 =====
         router.get("/api/search", (ex, p) -> {
             Map<String, String> q = WebHttp.query(ex);
@@ -179,6 +191,18 @@ public final class WebRoutes {
         router.get("/api/ai/blocks/{blockId}", (ex, p) -> WebHttp.json(ex, 200, ctx.aiBlock(p.get("blockId"))));
         router.get("/api/ai/topics", (ex, p) -> WebHttp.json(ex, 200, ctx.aiTopics()));
         router.get("/api/ai/notes/{key}/blocks", (ex, p) -> WebHttp.json(ex, 200, ctx.aiBlocks(p.get("key"))));
+        router.get("/api/ai/write-policy", (ex, p) -> WebHttp.json(ex, 200, ctx.aiWritePolicy()));
+
+        // ===== AI 直接写入（agent 令牌可用；能不能写由归属与授权判定，不是由令牌判定） =====
+        router.post("/api/ai/blocks/{blockId}/body", (ex, p) -> {
+            AiUpdateRequest req = WebHttp.bodyAs(ex, AiUpdateRequest.class);
+            WebHttp.json(ex, 200, ctx.aiUpdateBlock(actorOf(ex), p.get("blockId"), req.title(), req.body()));
+        });
+        router.post("/api/ai/notes/{key}/blocks", (ex, p) -> {
+            AiAppendRequest req = WebHttp.bodyAs(ex, AiAppendRequest.class);
+            WebHttp.json(ex, 200, ctx.aiAppendBlock(actorOf(ex), p.get("key"), req.domain(), req.topic(),
+                    req.title(), req.body(), req.scope(), req.sources()));
+        });
 
         // ===== AI 提议与反馈的人工审核（只给登录会话，agent 令牌进不来） =====
         router.get("/api/ai/overview", (ex, p) -> WebHttp.json(ex, 200, ctx.aiOverview()));

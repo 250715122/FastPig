@@ -142,6 +142,30 @@ public final class BlockIdCodec {
         return isSuffix(id.substring(MODEL_PREFIX.length()));
     }
 
+    /**
+     * 各种写法归成模型形态：{@code ku:xxx}、{@code ku_xxx}、裸 8 位后缀都认，
+     * 二次切分段的 {@code #pN} 原样带着（归回所属知识块是块仓库的事）。
+     * MCP 与 REST 共用这一份，免得两条入口对同一个 ID 给出不同答案。
+     */
+    public static String normalize(String id) {
+        if (id == null || id.isBlank()) {
+            throw new IllegalArgumentException("缺少块 ID");
+        }
+        String v = id.strip();
+        int sep = v.indexOf('#');
+        String head = sep < 0 ? v : v.substring(0, sep);
+        String tail = sep < 0 ? "" : v.substring(sep);
+        if (head.startsWith(FILE_PREFIX)) {
+            head = MODEL_PREFIX + head.substring(FILE_PREFIX.length());
+        } else if (!head.startsWith(MODEL_PREFIX) && head.length() == ID_LENGTH) {
+            head = MODEL_PREFIX + head;
+        }
+        if (!isValidId(head)) {
+            throw new IllegalArgumentException("块 ID 不合法: " + id);
+        }
+        return head + tail;
+    }
+
     private static String suffixOf(String id) {
         if (!isValidId(id)) {
             throw new IllegalArgumentException("非法块 ID: " + id);

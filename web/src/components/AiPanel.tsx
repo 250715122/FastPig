@@ -3,7 +3,7 @@ import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { api } from '../lib/api'
 import { absDate, relTime } from '../lib/format'
-import type { AiFeedback, AiOverview, ProposalView } from '../lib/types'
+import type { AiFeedback, AiGrantView, AiOverview, ProposalView } from '../lib/types'
 
 const VERDICT_LABEL: Record<string, string> = {
   useful: '有用',
@@ -25,17 +25,28 @@ export default function AiPanel() {
   const [overview, setOverview] = useState<AiOverview | null>(null)
   const [proposals, setProposals] = useState<ProposalView[]>([])
   const [feedback, setFeedback] = useState<AiFeedback[]>([])
+  const [grants, setGrants] = useState<AiGrantView[]>([])
   const [targets, setTargets] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [grantKind, setGrantKind] = useState<'note' | 'block'>('note')
+  const [grantTarget, setGrantTarget] = useState('')
+  const [grantReason, setGrantReason] = useState('')
+  const [grantDays, setGrantDays] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [o, p, f] = await Promise.all([api.aiOverview(), api.aiProposals(), api.aiFeedback(50)])
+      const [o, p, f, g] = await Promise.all([
+        api.aiOverview(),
+        api.aiProposals(),
+        api.aiFeedback(50),
+        api.aiGrants(),
+      ])
       setOverview(o)
       setProposals(p)
       setFeedback(f)
+      setGrants(g)
       setTargets((prev) => {
         const next = { ...prev }
         for (const item of p) {
@@ -104,6 +115,43 @@ export default function AiPanel() {
     await openBlock(blockId)
   }
 
+  const grant = async () => {
+    const target = grantTarget.trim()
+    if (!target) return
+    setBusy('grant')
+    try {
+      const days = grantDays.trim() === '' ? undefined : Number(grantDays)
+      if (days !== undefined && (!Number.isInteger(days) || days < 0)) {
+        toast({ kind: 'warn', text: '有效天数填 0 或正整数，0 表示永久' })
+        return
+      }
+      const g = await api.aiGrant(grantKind, target, grantReason.trim(), days)
+      toast({ kind: 'success', text: `已授权 AI 直接改 ${g.target}${g.desc ? `（${g.desc}）` : ''}` })
+      setGrantTarget('')
+      setGrantReason('')
+      setGrantDays('')
+      await load()
+    } catch (e) {
+      toast({ kind: 'error', text: '授权失败', detail: String(e) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const revoke = async (g: AiGrantView) => {
+    setBusy(`revoke:${g.kind}:${g.target}`)
+    try {
+      const out = await api.aiRevoke(g.kind, g.target)
+      toast({ kind: 'info', text: out.message })
+      await load()
+    } catch (e) {
+      toast({ kind: 'error', text: '撤销失败', detail: String(e) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const policy = overview?.writePolicy
   const pendingFeedback = feedback.filter((f) => f.verdict !== 'useful')
 
   return (
@@ -160,7 +208,13 @@ export default function AiPanel() {
                 {overview ? `错 ${overview.feedbackWrong} · 过时 ${overview.feedbackOutdated}` : '—'}
               </dd>
               <dt>AI 写入</dt>
-              <dd>{overview?.writeEnabled ? '允许提议与反馈（仍需人工采纳）' : '只读'}</dd>
+              <dd>
+                {policy?.writeEnabled
+                  ? `自己的块${policy.aiOwnWritable ? '可改' : '只读'} · 人工块${
+                      policy.humanAllWritable ? '全开' : '需授权'
+                    } · 追加${policy.appendDirect ? '直接落盘' : '需授权'}`
+                  : '只读'}
+              </dd>
               <dt>收件箱</dt>
               <dd style={{ wordBreak: 'break-all' }}>{overview?.inboxFile ?? '—'}</dd>
             </dl>
@@ -205,14 +259,133 @@ export default function AiPanel() {
             <div className="callout">
               <Icon name="shield" size={15} />
               <div>
-                <b>agent 令牌只能读</b>
+                <b>agent 令牌：读按可见性，写按归属</b>
                 <div>
-                  它只放开 /api/ai/ 下的检索与块接口，且一律按 AI 档位过滤：human/private 笔记、
-                  标了敏感的块、deprecated/archived 块都返回「不存在」。写笔记、改配置、同步、删除都做不到。
+                  它只放开 /api/ai/ 下的检索、读取与授权范围内的写入，且一律按 AI 档位过滤：human/private 笔记、
+                  标了敏感的块、deprecated/archived 块都返回「不存在」。人写的知识默认只读，AI 自己沉淀的块它能自己维护；
+                  采纳与驳回、授予与撤销权限都只有登录会话能做，agent 不能给自己发权限。
                   登录口令仍是全权身份，别把它填进 agent 配置。
                 </div>
               </div>
             </div>
+
+            <h3 className="settings-section-title">写入权限</h3>
+            <p className="settings-section-sub">
+              归属决定写权限：ID 行上带 author=ai 的块是 AI 沉淀的，它可以直接改；人写的块默认只读，
+              要么在下面点名授权，要么在设置里打开 kb.ai.write.human 总开关。授权存在 notes/_kb/ai-grants.yaml，
+              随笔记云同步，手改也即时生效；文件读不出来时按无授权处理，退回只读。
+            </p>
+            {policy ? (
+              <dl className="kv">
+                <dt>AI 改自己的块</dt>
+                <dd>{policy.aiOwnWritable ? '允许（kb.ai.write.ai.own）' : '关闭'}</dd>
+                <dt>人工块总开关</dt>
+                <dd>{policy.humanAllWritable ? '全开（kb.ai.write.human）' : '关闭，逐条授权才放行'}</dd>
+                <dt>直接追加新块</dt>
+                <dd>{policy.appendDirect ? '全开（kb.ai.append.direct）' : '关闭，授权整篇才放行'}</dd>
+                <dt>逐条授权</dt>
+                <dd>{policy.grantsEnabled ? `启用，默认有效 ${policy.grantTtlDays === 0 ? '永久' : `${policy.grantTtlDays} 天`}` : '停用，授权文件整份不算数'}</dd>
+                <dt>单次写入上限</dt>
+                <dd>{policy.maxChars} 字</dd>
+              </dl>
+            ) : null}
+
+            <div className="sync-card">
+              <h4>
+                <Icon name="key" size={15} style={{ color: 'var(--amber)' }} />
+                点名授权
+              </h4>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <select
+                  className="input"
+                  value={grantKind}
+                  onChange={(e) => setGrantKind(e.target.value as 'note' | 'block')}
+                  aria-label="授权粒度"
+                >
+                  <option value="note">整篇笔记</option>
+                  <option value="block">单个块</option>
+                </select>
+                <input
+                  className="input mono"
+                  style={{ flex: 1, minWidth: 180 }}
+                  list={grantKind === 'note' ? 'ai-note-keys' : undefined}
+                  value={grantTarget}
+                  placeholder={grantKind === 'note' ? '笔记快捷命令，如 mysql' : '块 ID，如 ku_7f3ka2mb'}
+                  onChange={(e) => setGrantTarget(e.target.value)}
+                  aria-label="授权目标"
+                />
+                <input
+                  className="input"
+                  style={{ width: 96 }}
+                  value={grantDays}
+                  placeholder={`天（${policy?.grantTtlDays ?? 0}）`}
+                  onChange={(e) => setGrantDays(e.target.value)}
+                  aria-label="有效天数"
+                />
+              </div>
+              <div className="row" style={{ gap: 8, marginTop: 8 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  value={grantReason}
+                  placeholder="授权理由，写进清单便于日后回溯"
+                  onChange={(e) => setGrantReason(e.target.value)}
+                  aria-label="授权理由"
+                />
+                <button
+                  className="btn primary"
+                  disabled={busy !== null || !grantTarget.trim()}
+                  onClick={() => void grant()}
+                >
+                  <Icon name="check" size={14} /> 授权
+                </button>
+              </div>
+              <span className="field-hint">
+                天数留空取配置默认值，0 表示永久。授权只解决「能不能改」，不解决「看不看得见」：
+                human/private 笔记与敏感块即使授权了，agent 那边仍然是「不存在」。
+              </span>
+            </div>
+
+            {grants.length === 0 ? (
+              <p className="settings-section-sub">还没有点名授权。人工创建的知识此刻对 AI 是只读的。</p>
+            ) : (
+              <div className="col" style={{ gap: 8 }}>
+                {grants.map((g) => (
+                  <div className="callout" key={`${g.kind}:${g.target}`}>
+                    <Icon name={g.expired ? 'alert' : 'key'} size={15} />
+                    <div style={{ flex: 1 }}>
+                      <b>
+                        <span className={`badge ${g.expired ? 'amber' : 'acid'}`}>
+                          {g.kind === 'note' ? '整篇' : '单块'}
+                        </span>{' '}
+                        <span className="mono">{g.target}</span>
+                        {g.desc ? ` · ${g.desc}` : ''}
+                        {g.expired ? ' · 已过期' : ''}
+                      </b>
+                      <div>
+                        {g.by} 授权于 {absDate(g.at)} ·{' '}
+                        {g.until === 0 ? '永久' : `有效至 ${absDate(g.until)}`}
+                        {g.reason ? ` · ${g.reason}` : ''}
+                      </div>
+                      <div className="row" style={{ gap: 8, marginTop: 4 }}>
+                        {g.kind === 'block' ? (
+                          <button className="btn ghost sm" onClick={() => void viewBlock(g.target)}>
+                            <Icon name="eye" size={13} /> 查看
+                          </button>
+                        ) : null}
+                        <button
+                          className="btn ghost sm"
+                          disabled={busy !== null}
+                          onClick={() => void revoke(g)}
+                        >
+                          <Icon name="x" size={13} /> 撤销
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <h3 className="settings-section-title">待审提议（{proposals.length}）</h3>
             {proposals.length === 0 ? (

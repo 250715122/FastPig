@@ -93,3 +93,5 @@ docs/
 # 网页端子工程：依赖与构建产物（前端源码在 web/src）
 web/node_modules/
 web/dist/
+# npm run build:jar 的产物，打进 jar 用；由 web/src 生成，不入库
+src/main/resources/web/

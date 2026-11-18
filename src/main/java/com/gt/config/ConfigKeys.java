@@ -97,8 +97,21 @@ public enum ConfigKeys {
     // ===== AI 接口 =====
     // 默认关闭：开启即等于把知识库交给本机 agent，令牌与写入都要用户显式决定
     MCP_ENABLED("mcp.enabled", false, null, null, Category.MCP, false, "启用 AI 接口（/mcp 与只读令牌）"),
-    MCP_TOKEN("mcp.token", "", null, null, Category.MCP, false, "agent 只读令牌（留空则首次启用时生成）"),
-    MCP_WRITE_ENABLED("mcp.write.enabled", false, null, null, Category.MCP, false, "允许 AI 提议知识与反馈（仍需人工采纳）"),
+    MCP_TOKEN("mcp.token", "", null, null, Category.MCP, false, "agent 令牌（留空则首次启用时生成）"),
+    MCP_WRITE_ENABLED("mcp.write.enabled", false, null, null, Category.MCP, false, "允许 AI 写入（提议/反馈/直接改，仍受下面几项约束）"),
+    // 归属决定写权限：人写的知识默认只读，AI 自己沉淀的块它可以自己维护。
+    // 放开人工块要么逐篇/逐块授权（ai-grants.yaml），要么显式打开下面这个总开关。
+    KB_AI_WRITE_AI_OWN("kb.ai.write.ai.own", true, null, null, Category.MCP, false, "AI 可直接改自己创建的块（author=ai）"),
+    KB_AI_WRITE_HUMAN("kb.ai.write.human", false, null, null, Category.MCP, false, "AI 可直接改人工创建的块（默认只读，需单独授权）"),
+    KB_AI_APPEND_DIRECT("kb.ai.append.direct", false, null, null, Category.MCP, false, "AI 可直接追加新块（默认进收件箱人工采纳）"),
+    KB_AI_GRANTS_ENABLED("kb.ai.grants.enabled", true, null, null, Category.MCP, false, "启用逐篇/逐块写入授权（notes/_kb/ai-grants.yaml）"),
+    KB_AI_GRANT_TTL_DAYS("kb.ai.grant.ttl.days", 0, 0, 3650, Category.MCP, false, "授权默认有效天数（0=永久）"),
+    KB_AI_WRITE_MAX_CHARS("kb.ai.write.max.chars", 20000, 200, 200000, Category.MCP, false, "AI 单次直接写入正文字数上限"),
+    // 收件箱上限：agent 循环提议时不该把磁盘写满，也不该让人面对几千条待审
+    KB_AI_INBOX_MAX_PENDING("kb.ai.inbox.max.pending", 200, 1, 10000, Category.MCP, false, "待审提议条数上限"),
+    KB_AI_INBOX_MAX_TITLE("kb.ai.inbox.max.title", 200, 20, 2000, Category.MCP, false, "提议标题字数上限"),
+    KB_AI_INBOX_MAX_BODY("kb.ai.inbox.max.body", 20000, 200, 200000, Category.MCP, false, "提议正文字数上限"),
+    MCP_INDEX_WAIT_SECONDS("mcp.index.wait.seconds", 20, 0, 300, Category.MCP, false, "stdio 首次调用等索引就绪的秒数（0=不等）"),
     ;
 
     /** 设置页分类。ABOUT 无配置项，仅用于导航。 */

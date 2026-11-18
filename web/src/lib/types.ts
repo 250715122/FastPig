@@ -81,6 +81,10 @@ export interface BlockDetail {
   fileEndLine: number
   /** 标了敏感：三路检索都搜不到这个块，AI 档位的正文里也会剔掉它。 */
   secret: boolean
+  /** 空串是人写的，'ai' 是 AI 沉淀的。归属决定 AI 能不能直接改它。 */
+  author: string
+  /** AI 当前能不能直接改写这一块（总开关 + 归属 + 逐条授权算出来的结果）。 */
+  aiWritable: boolean
 }
 
 export interface Suggestion {
@@ -319,6 +323,34 @@ export interface AiOverview {
   aiNoteCount: number
   aiBlockCount: number
   inboxFile: string
+  writePolicy: AiWritePolicy
+}
+
+/** 一条 AI 直接写入授权。until=0 表示永久；expired 由服务端按当前时间算好。 */
+export interface AiGrantView {
+  kind: 'note' | 'block'
+  target: string
+  desc: string
+  by: string
+  at: number
+  until: number
+  reason: string
+  expired: boolean
+}
+
+/**
+ * AI 写入权限的全貌。面板拿到的是全量授权清单，agent 通过 /api/ai/write-policy
+ * 拿到的只列它自己够得着的目标——否则授权清单就成了存在性探针。
+ */
+export interface AiWritePolicy {
+  writeEnabled: boolean
+  aiOwnWritable: boolean
+  humanAllWritable: boolean
+  appendDirect: boolean
+  grantsEnabled: boolean
+  grantTtlDays: number
+  maxChars: number
+  grants: AiGrantView[]
 }
 
 export interface AiProposal {

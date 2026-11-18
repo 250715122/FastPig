@@ -6,6 +6,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
+import com.gt.AppConfig;
+import com.gt.config.ConfigKeys;
 import com.gt.web.WebContext;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -113,10 +115,12 @@ public final class McpServer {
      * 第一次 tools/call 可能早于模型加载完成，等一小会儿再答。
      *
      * 不等的话 agent 拿到的是一个 available=false 的空结果，多半就据此认为「知识库里没有」，
-     * 而实际上只是这一进程还没热起来。上限 20 秒，超了照样答，把状态原样告诉对方。
+     * 而实际上只是这一进程还没热起来。上限由 {@code mcp.index.wait.seconds} 决定（默认 20 秒，0=不等），
+     * 超了照样答，把状态原样告诉对方。
      */
     private void awaitIndex() {
-        long deadline = System.currentTimeMillis() + 20_000L;
+        long waitMs = AppConfig.getInstance().getInt(ConfigKeys.MCP_INDEX_WAIT_SECONDS) * 1000L;
+        long deadline = System.currentTimeMillis() + waitMs;
         while (System.currentTimeMillis() < deadline) {
             if (!"loading".equals(String.valueOf(ctx.indexer().status().get("state")))) {
                 return;

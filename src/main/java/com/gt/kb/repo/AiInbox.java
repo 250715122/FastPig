@@ -2,6 +2,8 @@ package com.gt.kb.repo;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.gt.AppConfig;
+import com.gt.config.ConfigKeys;
 import com.gt.kb.id.BlockIdCodec;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -17,9 +19,10 @@ import java.util.List;
 /**
  * AI 提议收件箱：{@code <数据目录>/ai-inbox.jsonl}，一行一条待人工审核的新知识。
  *
- * agent 没有改笔记的权限，它能做的只是把想沉淀的内容放进来。放文件而不是直接写笔记，
- * 是因为独立 MCP 进程可能只读打开了索引（写锁在桌面端），此时任何落盘笔记的动作都会失败；
- * 收件箱与索引无关，人在网页端点「采纳」时才走正常的保存与差量索引路径。
+ * 人工创建的知识默认只给 AI 读，往那里沉淀就走这里：提议不碰笔记，人在网页端点「采纳」时才落盘。
+ * （AI 自己创建的块、或人点名授权过的笔记/块，另有直接改写与追加的通道，见 {@code WebContext.canWrite}。）
+ * 放文件而不是直接写笔记，是因为独立 MCP 进程可能只读打开了索引（写锁在桌面端），
+ * 那时笔记能落盘但差量索引会被跳过；收件箱与索引无关，采纳时才走正常的保存与差量索引路径。
  *
  * 采纳或驳回都会把这一行从文件里摘掉：队列里只留还没决定的，决定本身留在日志与笔记里
  * （被采纳的块带 {@code author=ai}，那就是它的出处）。
@@ -31,10 +34,19 @@ public final class AiInbox {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     public static final String FILE_NAME = "ai-inbox.jsonl";
-    /** 队列上限：agent 循环提议时不该把磁盘写满，也不该让人面对几千条待审。 */
-    public static final int MAX_PENDING = 200;
-    public static final int MAX_TITLE = 200;
-    public static final int MAX_BODY = 20_000;
+
+    /** 上限都走配置（设置页「AI 接口」），默认值见 {@link ConfigKeys}。 */
+    public static int maxPending() {
+        return AppConfig.getInstance().getInt(ConfigKeys.KB_AI_INBOX_MAX_PENDING);
+    }
+
+    public static int maxTitle() {
+        return AppConfig.getInstance().getInt(ConfigKeys.KB_AI_INBOX_MAX_TITLE);
+    }
+
+    public static int maxBody() {
+        return AppConfig.getInstance().getInt(ConfigKeys.KB_AI_INBOX_MAX_BODY);
+    }
 
     /** 一条提议。noteKey 为空表示按 domain/topic 找目标笔记，采纳时才定。 */
     public record Proposal(String id, long ts, String actor, String noteKey, String domain, String topic,
@@ -60,14 +72,16 @@ public final class AiInbox {
         if (body == null || body.isBlank()) {
             throw new IllegalArgumentException("提议缺少正文");
         }
-        if (title.length() > MAX_TITLE) {
-            throw new IllegalArgumentException("标题过长（上限 " + MAX_TITLE + " 字）");
+        int maxTitle = maxTitle();
+        if (title.length() > maxTitle) {
+            throw new IllegalArgumentException("标题过长（上限 " + maxTitle + " 字）");
         }
-        if (body.length() > MAX_BODY) {
-            throw new IllegalArgumentException("正文过长（上限 " + MAX_BODY + " 字），请拆成几条提议");
+        int maxBody = maxBody();
+        if (body.length() > maxBody) {
+            throw new IllegalArgumentException("正文过长（上限 " + maxBody + " 字），请拆成几条提议");
         }
         List<Proposal> pending = list();
-        if (pending.size() >= MAX_PENDING) {
+        if (pending.size() >= maxPending()) {
             throw new IllegalStateException("待审提议已有 " + pending.size() + " 条，先处理一些再提");
         }
         Proposal p = new Proposal(newId(), System.currentTimeMillis(),

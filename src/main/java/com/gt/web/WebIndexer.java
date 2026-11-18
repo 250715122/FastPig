@@ -370,13 +370,18 @@ public final class WebIndexer implements AutoCloseable {
         return service != null && service.isAvailable();
     }
 
+    /** 写锁在别的进程手里：能搜、能落盘笔记，但差量索引会被跳过。 */
+    public boolean isReadOnly() {
+        return service != null && service.isReadOnly();
+    }
+
     public Map<String, Object> status() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("state", state);
         out.put("message", message);
         out.put("available", available());
         out.put("lockContended", service != null && service.isLockContended());
-        out.put("readOnly", service != null && service.isReadOnly());
+        out.put("readOnly", isReadOnly());
         out.put("indexedCount", service == null ? 0 : service.getIndexedCount());
         out.put("schemaOutdated", service != null && service.isSchemaOutdated());
         out.put("rebuilding", rebuilding.get());
