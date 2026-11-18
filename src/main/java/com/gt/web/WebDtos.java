@@ -148,6 +148,36 @@ public final class WebDtos {
     public record OkResponse(boolean ok, String message) {
     }
 
+    // ==================== AI 作用域 ====================
+
+    /**
+     * 给 agent 的块：不带文件路径、行号偏移与敏感标记。
+     * 那些是人的编辑器跳转用的，agent 拿到只会多一条推测目录结构的路。
+     */
+    public record AiBlock(String blockId, String noteKey, String noteDesc, String title, List<String> path,
+                          String body, String status, String author, int startLine, int endLine,
+                          String domain, String topic, long updatedAt) {
+    }
+
+    /** 块清单里的一项，不含正文。 */
+    public record AiBlockRef(String blockId, String title, List<String> path, String status, String author,
+                             int startLine, int endLine) {
+    }
+
+    /** 一个主题下 AI 可见的笔记数与块数；human/private 笔记不计入，免得从数量上泄露存在性。 */
+    public record AiTopic(String domain, String topic, int noteCount, int blockCount) {
+    }
+
+    public record AiTopics(int noteCount, int blockCount, List<AiTopic> topics) {
+    }
+
+    /** 一条待审提议，附系统按 domain/topic 找出的落点建议；人采纳时可以改成别的笔记。 */
+    public record ProposalView(com.gt.kb.repo.AiInbox.Proposal proposal, String suggestedKey, String suggestedDesc) {
+    }
+
+    public record AcceptOutcome(String noteKey, String blockId, int version, String message) {
+    }
+
     /** 带 HTTP 状态码的业务异常，路由层统一转成 {"error": …}。 */
     public static final class WebException extends RuntimeException {
         public final int status;

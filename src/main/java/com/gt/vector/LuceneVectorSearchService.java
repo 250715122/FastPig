@@ -196,6 +196,43 @@ public class LuceneVectorSearchService implements VectorSearchService {
     }
 
     /**
+     * 只读初始化：不抢写锁，直接读盘上已提交的索引，索引目录取 user.dir/vector_index。
+     *
+     * 独立 MCP 进程走这条路：桌面端/网页端很可能正开着同一份数据，先抢一次锁再降级
+     * 只是白等一轮，而只读进程本来就不该写索引。
+     */
+    public synchronized void initializeReadOnly() {
+        initializeReadOnly(Paths.get(System.getProperty("user.dir"), INDEX_DIR));
+    }
+
+    synchronized void initializeReadOnly(Path dir) {
+        if (available) {
+            return;
+        }
+        indexPath = dir;
+        if (!Files.isDirectory(indexPath)) {
+            errorMessage = "索引目录不存在: " + indexPath + "（先在桌面端或网页端建一次索引）";
+            logger.error(errorMessage);
+            return;
+        }
+        if (!embedder.isAvailable()) {
+            embedder.initialize();
+        }
+        if (!embedder.isAvailable()) {
+            errorMessage = "Embedding 服务不可用: " + embedder.getErrorMessage();
+            logger.error(errorMessage);
+            return;
+        }
+        schemaOutdated = !isSchemaCurrent();
+        if (openReadOnly()) {
+            logger.info("索引以只读方式接入: {}，当前索引数量: {}", indexPath, getIndexedCount());
+        } else {
+            errorMessage = "只读打开索引失败: " + indexPath + "（盘上还没有任何已提交的索引？）";
+            logger.error(errorMessage);
+        }
+    }
+
+    /**
      * 抢不到写锁时的退路：把索引当只读打开。
      *
      * 读路径本来就不需要写锁：DirectoryReader.open(Directory) 读的是对端最近一次 commit，

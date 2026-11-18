@@ -2,6 +2,8 @@ package com.gt.web;
 
 import com.gt.AppConfig;
 import com.gt.config.ConfigKeys;
+import com.gt.kb.repo.SearchLog;
+import com.gt.mcp.McpServer;
 import com.gt.web.WebDtos.ConfigRequest;
 import com.gt.web.WebDtos.LoginRequest;
 import com.gt.web.WebDtos.OkResponse;
@@ -25,9 +27,12 @@ public final class WebRoutes {
 
     private final WebContext ctx;
     private final WebHttp.Router router = new WebHttp.Router();
+    /** 内嵌 MCP 的服务端：客户端名在 initialize 时记下，后续请求共用，actor 才连得起来。 */
+    private final McpServer mcp;
 
     public WebRoutes(WebContext ctx) {
         this.ctx = ctx;
+        this.mcp = new McpServer(ctx);
         register();
     }
 
@@ -165,6 +170,61 @@ public final class WebRoutes {
 
         router.get("/api/system", (ex, p) -> WebHttp.json(ex, 200, ctx.system()));
         router.get("/api/events", (ex, p) -> ctx.events().attach(ex, ctx.hello()));
+
+        // ===== AI 作用域只读（agent 令牌与登录会话都能用，判定同一套） =====
+        router.get("/api/ai/search", (ex, p) -> {
+            Map<String, String> q = WebHttp.query(ex);
+            WebHttp.json(ex, 200, ctx.aiSearch(q.get("q"), q, actorOf(ex)));
+        });
+        router.get("/api/ai/blocks/{blockId}", (ex, p) -> WebHttp.json(ex, 200, ctx.aiBlock(p.get("blockId"))));
+        router.get("/api/ai/topics", (ex, p) -> WebHttp.json(ex, 200, ctx.aiTopics()));
+        router.get("/api/ai/notes/{key}/blocks", (ex, p) -> WebHttp.json(ex, 200, ctx.aiBlocks(p.get("key"))));
+
+        // ===== AI 提议与反馈的人工审核（只给登录会话，agent 令牌进不来） =====
+        router.get("/api/ai/overview", (ex, p) -> WebHttp.json(ex, 200, ctx.aiOverview()));
+        router.get("/api/ai/proposals", (ex, p) -> WebHttp.json(ex, 200, ctx.proposals()));
+        router.post("/api/ai/proposals/{id}/accept", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.acceptProposal(p.get("id"), WebHttp.param(ex, "noteKey", ""))));
+        router.post("/api/ai/proposals/{id}/reject", (ex, p) -> WebHttp.json(ex, 200, ctx.rejectProposal(p.get("id"))));
+        router.get("/api/ai/feedback", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.feedback(limitParam(ex), WebHttp.param(ex, "verdict", ""))));
+    }
+
+    private static int limitParam(HttpExchange ex) {
+        try {
+            return Math.max(1, Math.min(1000, Integer.parseInt(WebHttp.param(ex, "limit", "100"))));
+        } catch (NumberFormatException e) {
+            return 100;
+        }
+    }
+
+    /**
+     * 内嵌 MCP 端点：POST /mcp，一条 JSON-RPC 请求一条回应，通知回 202 空体。
+     *
+     * 与独立 stdio 进程共用 {@link McpServer}，工具与判定完全一致；区别只是这一端
+     * 与网页端共享索引（可能是可写的），而 stdio 端永远只读。
+     * 写入类工具在这里同样受 mcp.write.enabled 管，agent 令牌本身只放开 /api/ai/ 的 GET。
+     */
+    public void dispatchMcp(HttpExchange ex) throws Exception {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            WebHttp.error(ex, 405, "MCP 端点只接受 POST（一条 JSON-RPC 请求一条回应）");
+            return;
+        }
+        String response = mcp.handle(WebHttp.body(ex));
+        if (response == null) {
+            WebHttp.empty(ex, 202);
+        } else {
+            WebHttp.text(ex, 200, "application/json; charset=utf-8", response);
+        }
+    }
+
+    /** 检索日志里的 actor：登录会话是人，agent 令牌按 client 参数分辨是哪个脚本/客户端。 */
+    private String actorOf(HttpExchange ex) {
+        if (!ctx.auth().isAgent(ex)) {
+            return SearchLog.ACTOR_HUMAN;
+        }
+        String client = WebHttp.param(ex, "client", "rest").replaceAll("[^A-Za-z0-9._-]", "");
+        return SearchLog.ACTOR_AI_PREFIX + (client.isEmpty() ? "rest" : client);
     }
 
     private static long ttlSeconds() {

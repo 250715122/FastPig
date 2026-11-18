@@ -13,12 +13,15 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
- * 检索日志：一次搜索一行，记下问了什么、走的哪一档、回来几条、谁排在最前。
+ * 检索日志：一次搜索一行，记下谁问了什么、走的哪一档、回来几条、谁排在最前。
  *
  * 单独一个 searchlog.db，不放 fastpig.db：整库同步模式会把 fastpig.db 原样上传，
  * 而查询串是「这个人此刻在想什么」，是这份数据里最不该上行的一样。
+ * AI 对块的反馈（{@code kb_block_feedback}）同理放这里：反馈说明里常带着当时的查询上下文。
  *
  * 写失败只打日志，不往外抛：调参用的记录不该让一次检索失败。
  */
@@ -32,9 +35,21 @@ public final class SearchLog implements AutoCloseable {
     /** 攒够这么多条再清一次过期记录：清表是写操作，不能每查一次就来一遍。 */
     private static final int PRUNE_EVERY = 200;
 
+    /** 人在网页端/桌面端检索时的 actor；agent 走 {@code ai:<客户端名>}。 */
+    public static final String ACTOR_HUMAN = "human";
+    public static final String ACTOR_AI_PREFIX = "ai:";
+
+    /** AI 反馈只认这三种，wrong/outdated 是要人处理的信号。 */
+    public static final Set<String> VERDICTS = Set.of("useful", "wrong", "outdated");
+
     /** 一行的读回视图，字段与建表语句同序。 */
     public record Row(long ts, String query, String tier, int hits, long tookMs,
-                      boolean available, String filters, String topBlocks) {
+                      boolean available, String filters, String topBlocks, String actor) {
+    }
+
+    /** 一条 AI 反馈的读回视图。 */
+    public record Feedback(long ts, String blockId, String noteKey, String verdict,
+                           String comment, String actor) {
     }
 
     private final String dbPath;
@@ -61,11 +76,23 @@ public final class SearchLog implements AutoCloseable {
                     "took_ms INTEGER,\n" +
                     "available INTEGER,\n" +
                     "filters TEXT,\n" +
-                    "top_blocks TEXT\n" +
+                    "top_blocks TEXT,\n" +
+                    "actor TEXT\n" +
                     ")");
             // 没有主键：同一毫秒的两次查询是常态，按 ts 查而不是按 id
             st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_log_ts ON kb_search_log(ts)");
             st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_log_tier ON kb_search_log(tier, ts)");
+            addColumnIfMissing(st, "kb_search_log", "actor", "TEXT");
+            st.execute("CREATE TABLE IF NOT EXISTS kb_block_feedback (\n" +
+                    "ts INTEGER,\n" +
+                    "block_id TEXT,\n" +
+                    "note_key TEXT,\n" +
+                    "verdict TEXT,\n" +
+                    "comment TEXT,\n" +
+                    "actor TEXT\n" +
+                    ")");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_block_feedback_ts ON kb_block_feedback(ts)");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_block_feedback_block ON kb_block_feedback(block_id)");
         } catch (SQLException e) {
             broken = true;
             close();
@@ -73,6 +100,19 @@ public final class SearchLog implements AutoCloseable {
             return;
         }
         pruneExpired();
+    }
+
+    /** 老库补列：B6 建的表没有 actor，升级后第一次打开时补上，历史行留空。 */
+    private static void addColumnIfMissing(Statement st, String table, String column, String type)
+            throws SQLException {
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                if (column.equalsIgnoreCase(rs.getString("name"))) {
+                    return;
+                }
+            }
+        }
+        st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
     }
 
     private Connection connection() throws SQLException {
@@ -96,11 +136,17 @@ public final class SearchLog implements AutoCloseable {
      */
     public void write(String query, String tier, int hits, long tookMs, boolean available,
                       String filters, String topBlocks) {
+        write(query, tier, hits, tookMs, available, filters, topBlocks, ACTOR_HUMAN);
+    }
+
+    /** 同上，多一个 actor：人在用还是哪个 agent 在用，调参时要分得开。 */
+    public void write(String query, String tier, int hits, long tookMs, boolean available,
+                      String filters, String topBlocks, String actor) {
         if (broken || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_SEARCHLOG_ENABLED)) {
             return;
         }
-        String sql = "INSERT INTO kb_search_log(ts, query, tier, hits, took_ms, available, filters, top_blocks)"
-                + " VALUES(?,?,?,?,?,?,?,?)";
+        String sql = "INSERT INTO kb_search_log(ts, query, tier, hits, took_ms, available, filters, top_blocks, actor)"
+                + " VALUES(?,?,?,?,?,?,?,?,?)";
         synchronized (this) {
             try (PreparedStatement ps = connection().prepareStatement(sql)) {
                 ps.setLong(1, System.currentTimeMillis());
@@ -111,6 +157,7 @@ public final class SearchLog implements AutoCloseable {
                 ps.setInt(6, available ? 1 : 0);
                 ps.setString(7, clip(filters));
                 ps.setString(8, clip(topBlocks));
+                ps.setString(9, clip(actor == null || actor.isBlank() ? ACTOR_HUMAN : actor));
                 ps.executeUpdate();
                 if (++writesSincePrune >= PRUNE_EVERY) {
                     writesSincePrune = 0;
@@ -122,26 +169,100 @@ public final class SearchLog implements AutoCloseable {
         }
     }
 
-    /** 最近若干条，新的在前。设置页与调参脚本还没接，先留给测试读。 */
+    /**
+     * 记一条 AI 对块的反馈。
+     *
+     * 反馈不改笔记：wrong/outdated 只是给人看的待处理信号，改不改由人决定。
+     * 与检索日志不同，它不按保留天数清理——量小，且「这块被标错过」是要长期留着的治理依据。
+     * 但 {@code kb.searchlog.enabled} 关掉时同样不写：同一个库，同一份隐私决定。
+     */
+    public void writeFeedback(String blockId, String noteKey, String verdict, String comment, String actor) {
+        if (broken || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_SEARCHLOG_ENABLED)) {
+            return;
+        }
+        String v = verdict == null ? "" : verdict.strip().toLowerCase(Locale.ROOT);
+        if (!VERDICTS.contains(v)) {
+            throw new IllegalArgumentException("反馈只认 useful/wrong/outdated，收到 " + verdict);
+        }
+        String sql = "INSERT INTO kb_block_feedback(ts, block_id, note_key, verdict, comment, actor)"
+                + " VALUES(?,?,?,?,?,?)";
+        synchronized (this) {
+            try (PreparedStatement ps = connection().prepareStatement(sql)) {
+                ps.setLong(1, System.currentTimeMillis());
+                ps.setString(2, clip(blockId));
+                ps.setString(3, clip(noteKey));
+                ps.setString(4, v);
+                ps.setString(5, clip(comment));
+                ps.setString(6, clip(actor == null || actor.isBlank() ? ACTOR_HUMAN : actor));
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                logger.warn("[SearchLog] 写入块反馈失败: {}", e.getMessage());
+            }
+        }
+    }
+
+    /** 最近若干条，新的在前。 */
     public synchronized List<Row> recent(int limit) {
         if (broken) {
             return List.of();
         }
         List<Row> out = new ArrayList<>();
-        String sql = "SELECT ts, query, tier, hits, took_ms, available, filters, top_blocks"
+        String sql = "SELECT ts, query, tier, hits, took_ms, available, filters, top_blocks, actor"
                 + " FROM kb_search_log ORDER BY ts DESC, rowid DESC LIMIT ?";
         try (PreparedStatement ps = connection().prepareStatement(sql)) {
             ps.setInt(1, Math.max(0, limit));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     out.add(new Row(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getInt(4),
-                            rs.getLong(5), rs.getInt(6) == 1, rs.getString(7), rs.getString(8)));
+                            rs.getLong(5), rs.getInt(6) == 1, rs.getString(7), rs.getString(8),
+                            rs.getString(9)));
                 }
             }
         } catch (SQLException e) {
             logger.warn("[SearchLog] 读取检索日志失败: {}", e.getMessage());
         }
         return out;
+    }
+
+    /** 最近若干条反馈，新的在前；{@code verdict} 为空表示不限。 */
+    public synchronized List<Feedback> recentFeedback(int limit, String verdict) {
+        if (broken) {
+            return List.of();
+        }
+        List<Feedback> out = new ArrayList<>();
+        String v = verdict == null || verdict.isBlank() ? null : verdict.strip().toLowerCase(Locale.ROOT);
+        String sql = "SELECT ts, block_id, note_key, verdict, comment, actor FROM kb_block_feedback"
+                + (v == null ? "" : " WHERE verdict = ?")
+                + " ORDER BY ts DESC, rowid DESC LIMIT ?";
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            int i = 1;
+            if (v != null) {
+                ps.setString(i++, v);
+            }
+            ps.setInt(i, Math.max(0, limit));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new Feedback(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+                            rs.getString(5), rs.getString(6)));
+                }
+            }
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 读取块反馈失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    public synchronized long feedbackCount() {
+        if (broken) {
+            return -1;
+        }
+        try (Statement st = connection().createStatement(); ResultSet rs = st.executeQuery(
+                "SELECT COUNT(*) FROM kb_block_feedback")) {
+            return rs.next() ? rs.getLong(1) : 0;
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 统计块反馈失败: {}", e.getMessage());
+            return -1;
+        }
     }
 
     public synchronized long count() {

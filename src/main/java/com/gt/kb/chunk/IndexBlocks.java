@@ -165,6 +165,24 @@ public final class IndexBlocks {
         return block.id().endsWith(NOTE_SUFFIX);
     }
 
+    /**
+     * 这个知识块能不能直接交给 AI：自己没标敏感/受限，行范围里也没盖着别人标的那几种。
+     *
+     * 检索结果天生安全（{@link #of} 已经把这些块剔掉了），但「按 ID 直接取块」是另一条路，
+     * 不查这一遍就等于给 agent 开了一个绕过索引的口子。判定与 {@link #of} 共用同一套规则。
+     */
+    public static boolean visibleToAi(KnowledgeBlock block, String bodyMd) {
+        if (block == null || isNoteDoc(block)) {
+            return false;
+        }
+        String body = bodyMd == null ? "" : bodyMd;
+        if (BlockSensitivity.excludes(BlockSensitivity.secretIdLines(body), block.id(),
+                block.startLine(), block.endLine())) {
+            return false;
+        }
+        return !BlockStatus.isRestricted(effectiveStatus(block, BlockStatus.restrictedMarks(body)));
+    }
+
     /** 文档所属知识块的标题：索引块取面包屑末位，知识块就是自身标题。 */
     public static String blockTitleOf(KnowledgeBlock block) {
         List<String> path = block.path();

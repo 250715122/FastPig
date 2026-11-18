@@ -1,4 +1,7 @@
 import type {
+  AcceptOutcome,
+  AiFeedback,
+  AiOverview,
   AssetOutcome,
   AuthStatus,
   BlockDetail,
@@ -8,6 +11,7 @@ import type {
   GuessResult,
   NoteDetail,
   NoteMeta,
+  ProposalView,
   SaveOutcome,
   SaveRequest,
   SearchResponse,
@@ -160,4 +164,16 @@ export const api = {
   reconnectIndex: () => request<{ ok: boolean; message?: string }>('/api/index/reconnect', { method: 'POST' }),
   rebuildIndex: () => request<{ ok: boolean; message?: string }>('/api/index/rebuild', { method: 'POST' }),
   system: () => request<SystemInfo>('/api/system'),
+
+  aiOverview: () => request<AiOverview>('/api/ai/overview'),
+  aiProposals: () => request<ProposalView[]>('/api/ai/proposals'),
+  aiAccept: (id: string, noteKey?: string) =>
+    request<AcceptOutcome>(
+      `/api/ai/proposals/${enc(id)}/accept${noteKey ? `?noteKey=${enc(noteKey)}` : ''}`,
+      { method: 'POST' },
+    ),
+  aiReject: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/api/ai/proposals/${enc(id)}/reject`, { method: 'POST' }),
+  aiFeedback: (limit = 100, verdict = '') =>
+    request<AiFeedback[]>(`/api/ai/feedback?limit=${limit}${verdict ? `&verdict=${enc(verdict)}` : ''}`),
 }

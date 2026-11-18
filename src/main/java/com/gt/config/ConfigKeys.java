@@ -93,6 +93,12 @@ public enum ConfigKeys {
     WEB_SESSION_TTL("web.session.ttl", 720, 5, 10080, Category.WEB, false, "登录会话有效期（分钟）"),
     // 默认关闭：桌面端与网页端同时上传会互相抢版本，需要谁同步由用户显式指定
     WEB_SYNC_ENABLED("web.sync.enabled", false, null, null, Category.WEB, false, "网页端参与云同步"),
+
+    // ===== AI 接口 =====
+    // 默认关闭：开启即等于把知识库交给本机 agent，令牌与写入都要用户显式决定
+    MCP_ENABLED("mcp.enabled", false, null, null, Category.MCP, false, "启用 AI 接口（/mcp 与只读令牌）"),
+    MCP_TOKEN("mcp.token", "", null, null, Category.MCP, false, "agent 只读令牌（留空则首次启用时生成）"),
+    MCP_WRITE_ENABLED("mcp.write.enabled", false, null, null, Category.MCP, false, "允许 AI 提议知识与反馈（仍需人工采纳）"),
     ;
 
     /** 设置页分类。ABOUT 无配置项，仅用于导航。 */
@@ -106,6 +112,7 @@ public enum ConfigKeys {
         INDEX("索引"),
         KB("知识库"),
         WEB("网页端"),
+        MCP("AI 接口"),
         ABOUT("关于");
 
         public final String label;

@@ -310,3 +310,48 @@ export interface SaveRequest {
   assets?: string[]
   plaintextHash?: string
 }
+export interface AiOverview {
+  mcpEnabled: boolean
+  writeEnabled: boolean
+  pending: number
+  feedbackWrong: number
+  feedbackOutdated: number
+  aiNoteCount: number
+  aiBlockCount: number
+  inboxFile: string
+}
+
+export interface AiProposal {
+  id: string
+  ts: number
+  actor: string
+  noteKey: string | null
+  domain: string | null
+  topic: string | null
+  title: string
+  body: string
+  scope: string | null
+  sources: string[] | null
+}
+
+export interface ProposalView {
+  proposal: AiProposal
+  suggestedKey: string | null
+  suggestedDesc: string | null
+}
+
+export interface AcceptOutcome {
+  noteKey: string
+  blockId: string | null
+  version: number
+  message: string
+}
+
+export interface AiFeedback {
+  ts: number
+  blockId: string
+  noteKey: string
+  verdict: string
+  comment: string | null
+  actor: string
+}

@@ -13,6 +13,7 @@ import CommandPalette from './components/CommandPalette'
 import NoteDrawer from './components/NoteDrawer'
 import Settings from './components/Settings'
 import SyncPanel from './components/SyncPanel'
+import AiPanel from './components/AiPanel'
 import PrivateDialog from './components/PrivateDialog'
 import NewNoteDialog from './components/NewNoteDialog'
 import BlockDialog from './components/BlockDialog'
@@ -35,6 +36,7 @@ function Rail() {
   const toggleSide = useStore((s) => s.toggleSide)
   const setSettings = useStore((s) => s.setSettings)
   const setSyncOpen = useStore((s) => s.setSyncOpen)
+  const setAiOpen = useStore((s) => s.setAiOpen)
   const setPalette = useStore((s) => s.setPalette)
   const setNewNoteOpen = useStore((s) => s.setNewNoteOpen)
   const theme = useStore((s) => s.theme)
@@ -73,6 +75,9 @@ function Rail() {
       </button>
       <button className="rail-btn" onClick={() => setSyncOpen(true)} title="云同步" aria-label="云同步">
         <Icon name="cloudUp" size={19} />
+      </button>
+      <button className="rail-btn" onClick={() => setAiOpen(true)} title="AI 接口" aria-label="AI 接口">
+        <Icon name="sparkles" size={19} />
       </button>
       <div className="rail-spacer" />
       <button
@@ -145,6 +150,7 @@ export default function App() {
   const settingsOpen = useStore((s) => s.settingsOpen)
   const paletteOpen = useStore((s) => s.paletteOpen)
   const syncOpen = useStore((s) => s.syncOpen)
+  const aiOpen = useStore((s) => s.aiOpen)
   const privateTarget = useStore((s) => s.privateTarget)
   const newNoteOpen = useStore((s) => s.newNoteOpen)
   const blockDetail = useStore((s) => s.blockDetail)
@@ -171,6 +177,7 @@ export default function App() {
         if (s.paletteOpen) s.setPalette(false)
         else if (s.settingsOpen) s.setSettings(false)
         else if (s.syncOpen) s.setSyncOpen(false)
+        else if (s.aiOpen) s.setAiOpen(false)
         else if (s.newNoteOpen) s.setNewNoteOpen(false)
         else if (s.privateTarget) s.setPrivateTarget(null)
         else if (s.blockDetail) s.setBlockDetail(null)
@@ -297,6 +304,7 @@ export default function App() {
       {drawerOpen ? <NoteDrawer /> : null}
       {settingsOpen ? <Settings /> : null}
       {syncOpen ? <SyncPanel /> : null}
+      {aiOpen ? <AiPanel /> : null}
       {newNoteOpen ? <NewNoteDialog /> : null}
       {privateTarget ? <PrivateDialog /> : null}
       {blockDetail ? <BlockDialog /> : null}

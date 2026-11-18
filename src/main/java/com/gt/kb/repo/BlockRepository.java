@@ -35,6 +35,9 @@ public interface BlockRepository {
     /** 按块 ID 定位到文件与行号，供编辑器跳转。 */
     Optional<BlockLocation> locate(String blockId);
 
+    /** 这个块 ID 是否已被别的笔记占用：补 ID 时用来避开跨笔记撞车。 */
+    boolean isIdTakenByOtherNote(String blockId, String noteKey);
+
     /**
      * 整篇正文（不含 front matter），供 GUI 显示。笔记不存在时返回空串。
      * 与 {@code NoteFileStorage.loadFromFile} 同口径：首尾空白已被 trim。

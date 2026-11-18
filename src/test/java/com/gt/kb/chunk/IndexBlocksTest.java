@@ -254,4 +254,88 @@ class IndexBlocksTest {
             }
         }
     }
+
+    // ==================== 按 ID 直接取块的可见性 ====================
+
+    private static List<KnowledgeBlock> knowledge(String body) {
+        return new DefaultChunker().chunk("mysql", "MySQL 运维", body, ChunkProfile.forNote(null, null));
+    }
+
+    private static KnowledgeBlock byId(List<KnowledgeBlock> blocks, String id) {
+        return blocks.stream().filter(b -> id.equals(b.id())).findFirst().orElseThrow();
+    }
+
+    @Test
+    @DisplayName("进了索引的块按 ID 也取得到：检索与直取共用一套判定")
+    void indexedBlocksAreVisibleToAi() {
+        String body = HOST + "\n\n# 慢查询\n<!-- ku:cccc4444 status=verified -->\n\n看执行计划。\n";
+        List<KnowledgeBlock> indexed = IndexBlocks.of(note("mysql", body)).stream()
+                .filter(b -> !IndexBlocks.isNoteDoc(b)).toList();
+
+        assertFalse(indexed.isEmpty(), "基线：这篇该有块进索引");
+        for (KnowledgeBlock b : indexed) {
+            assertTrue(IndexBlocks.visibleToAi(b, body), "索引里有却直取不到: " + b.id());
+        }
+    }
+
+    @Test
+    @DisplayName("敏感、废弃、归档的块猜对 ID 也取不到")
+    void secretAndRestrictedBlocksAreNotVisibleToAi() {
+        String body = HOST + SECRET_TAIL
+                + "\n\n# 旧集群\n<!-- ku:cccc4444 status=deprecated -->\n\n已经下线的地址。\n"
+                + "\n\n# 归档\n<!-- ku:dddd5555 status=archived -->\n\n归档内容。\n";
+        List<KnowledgeBlock> blocks = knowledge(body);
+
+        for (String id : new String[] {"ku_bbbb3333", "ku_cccc4444", "ku_dddd5555"}) {
+            assertFalse(IndexBlocks.visibleToAi(byId(blocks, id), body), id);
+        }
+        assertTrue(IndexBlocks.visibleToAi(byId(blocks, "ku_aaaa2222"), body), "同篇干净块不该被牵连");
+        // 基线：摘掉标记后这三块都可见，说明上面的断言不是空转
+        String plain = body.replace(" sensitivity=secret", "").replace(" status=deprecated", "")
+                .replace(" status=archived", "");
+        List<KnowledgeBlock> plainBlocks = knowledge(plain);
+        for (String id : new String[] {"ku_bbbb3333", "ku_cccc4444", "ku_dddd5555"}) {
+            assertTrue(IndexBlocks.visibleToAi(byId(plainBlocks, id), plain), id);
+        }
+    }
+
+    @Test
+    @DisplayName("短敏感块被并进邻居时：索引侧宿主整块退出，直取侧宿主正文本就不含那一段")
+    void mergedShortSecretBlockNeverLeaksThroughEitherPath() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
+                + "\n\n## 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
+        List<KnowledgeBlock> blocks = knowledge(body);
+        KnowledgeBlock host = byId(blocks, "ku_aaaa2222");
+
+        // 块目录存的是未归并的知识块，宿主正文不含被吞掉的敏感段，所以它自己仍可见
+        assertTrue(IndexBlocks.visibleToAi(host, body));
+        assertFalse(host.body().contains("hunter7"), host.body());
+        assertFalse(IndexBlocks.visibleToAi(byId(blocks, "ku_bbbb3333"), body));
+        // 索引侧归并后的宿主文档整块退出：两条路都不会把敏感段交出去
+        assertTrue(IndexBlocks.of(note("mysql", body)).stream()
+                .noneMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "敏感段漏进索引了");
+    }
+
+    @Test
+    @DisplayName("笔记名文档不是知识块，直取一律不认；null 也不抛")
+    void noteDocAndNullAreNeverVisible() {
+        String body = HOST;
+        KnowledgeBlock noteDoc = IndexBlocks.of(note("mysql", body)).get(0);
+
+        assertTrue(IndexBlocks.isNoteDoc(noteDoc));
+        assertFalse(IndexBlocks.visibleToAi(noteDoc, body));
+        assertFalse(IndexBlocks.visibleToAi(null, body));
+    }
+
+    @Test
+    @DisplayName("draft 与 verified 都可见，正文为 null 时按空正文判定")
+    void draftAndVerifiedStayVisible() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包。\n";
+        KnowledgeBlock draft = byId(knowledge(body), "ku_aaaa2222");
+
+        assertTrue(IndexBlocks.visibleToAi(draft, body));
+        assertTrue(IndexBlocks.visibleToAi(draft, null));
+        String verified = body.replace("<!-- ku:aaaa2222 -->", "<!-- ku:aaaa2222 status=verified -->");
+        assertTrue(IndexBlocks.visibleToAi(byId(knowledge(verified), "ku_aaaa2222"), verified));
+    }
 }

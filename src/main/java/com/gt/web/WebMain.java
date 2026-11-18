@@ -50,6 +50,10 @@ public final class WebMain {
         }
         ctx.boot();
 
+        if (config.getBoolean(ConfigKeys.MCP_ENABLED)) {
+            WebAuth.ensureAgentToken();
+        }
+
         WebRoutes routes = new WebRoutes(ctx);
         WebStatic statics = new WebStatic(baseDir, opts.webDir);
 
@@ -76,14 +80,31 @@ public final class WebMain {
         if (ctx.auth().setupRequired()) {
             System.out.println("  首次使用     →  在本机浏览器打开上面地址设置登录口令（仅回环地址可设置）");
         }
+        if (config.getBoolean(ConfigKeys.MCP_ENABLED)) {
+            System.out.println("  AI 接口      →  /mcp 已启用；令牌见设置页「AI 接口」或 config.properties 的 mcp.token");
+        }
         System.out.println();
     }
 
     private static void handle(HttpExchange ex, WebContext ctx, WebRoutes routes, WebStatic statics) {
         String path = ex.getRequestURI().getPath();
         try {
+            if (path.equals("/mcp")) {
+                if (!ctx.auth().isAgent(ex)) {
+                    WebHttp.error(ex, 401, "MCP 端点需要 agent 令牌：Authorization: Bearer <mcp.token>");
+                    return;
+                }
+                routes.dispatchMcp(ex);
+                return;
+            }
             if (path.startsWith("/api/")) {
-                if (!PUBLIC_API.contains(path) && !ctx.auth().isAuthenticated(ex)) {
+                if (ctx.auth().isAgent(ex)) {
+                    // 令牌是只读身份：审核采纳这类动作属于人，agent 连自己的提议都不能自己批
+                    if (!"GET".equalsIgnoreCase(ex.getRequestMethod()) || !agentReadable(path)) {
+                        WebHttp.error(ex, 403, "agent 令牌只能读 /api/ai/ 下的检索与块接口");
+                        return;
+                    }
+                } else if (!PUBLIC_API.contains(path) && !ctx.auth().isAuthenticated(ex)) {
                     WebHttp.error(ex, 401, "未登录或会话已过期");
                     return;
                 }
@@ -96,6 +117,17 @@ public final class WebMain {
         } catch (Exception e) {
             routes.handleFailure(ex, e);
         }
+    }
+
+    /** agent 令牌能走的只读接口，逐个列出来而不是放开整个 /api/ai/ 前缀。 */
+    private static boolean agentReadable(String path) {
+        if (path.equals("/api/ai/search") || path.equals("/api/ai/topics")) {
+            return true;
+        }
+        if (path.startsWith("/api/ai/blocks/")) {
+            return true;
+        }
+        return path.startsWith("/api/ai/notes/") && path.endsWith("/blocks");
     }
 
     private static final class Options {

@@ -68,30 +68,7 @@ public final class DefaultChunker implements Chunker {
     }
 
     private List<Piece> knowledgePieces(String[] lines, boolean[] inCode, String desc, ChunkProfile profile) {
-        Map<Integer, Boundary> candidates = new TreeMap<>();
-        for (int i = 0; i < lines.length; i++) {
-            if (inCode[i]) {
-                continue;
-            }
-            Optional<BlockIdCodec.IdLine> id = BlockIdCodec.parse(lines[i]);
-            if (id.isPresent()) {
-                Boundary prev = candidates.get(i - 1);
-                if (prev != null && prev.id == null) {
-                    prev.id = id.get().id();
-                    prev.status = statusOrNull(id.get());
-                    // 原文里已有 ID 的块必须始终成块，否则改切分级别会让 ID 凭空消失
-                    prev.pinned = true;
-                } else {
-                    candidates.put(i, Boundary.forced(i, id.get().id(), statusOrNull(id.get())));
-                }
-                continue;
-            }
-            Boundary b = boundary(lines, inCode, i);
-            if (b != null) {
-                candidates.put(i, b);
-            }
-        }
-
+        Map<Integer, Boundary> candidates = boundaries(lines, inCode);
         int primary = primaryLevel(candidates.values(), profile);
         List<Boundary> selected = new ArrayList<>();
         for (Boundary b : candidates.values()) {
@@ -131,6 +108,48 @@ public final class DefaultChunker implements Chunker {
             }
         }
         return mergeShort(pieces, profile.minChars());
+    }
+
+    /** 全部候选边界：标题、编号、日期条目，以及原文里已有的块 ID 行。 */
+    private static Map<Integer, Boundary> boundaries(String[] lines, boolean[] inCode) {
+        Map<Integer, Boundary> candidates = new TreeMap<>();
+        for (int i = 0; i < lines.length; i++) {
+            if (inCode[i]) {
+                continue;
+            }
+            Optional<BlockIdCodec.IdLine> id = BlockIdCodec.parse(lines[i]);
+            if (id.isPresent()) {
+                Boundary prev = candidates.get(i - 1);
+                if (prev != null && prev.id == null) {
+                    prev.id = id.get().id();
+                    prev.status = statusOrNull(id.get());
+                    // 原文里已有 ID 的块必须始终成块，否则改切分级别会让 ID 凭空消失
+                    prev.pinned = true;
+                } else {
+                    candidates.put(i, Boundary.forced(i, id.get().id(), statusOrNull(id.get())));
+                }
+                continue;
+            }
+            Boundary b = boundary(lines, inCode, i);
+            if (b != null) {
+                candidates.put(i, b);
+            }
+        }
+        return candidates;
+    }
+
+    /**
+     * 这篇笔记当前的主切分级：没有标题结构时 -1，按日期切时 {@link KnowledgeBlock#LEVEL_DATE}。
+     *
+     * 往笔记末尾追加新块时要用同一级标题。更浅的标题会把主切分级拉过去，整篇跟着重新切分；
+     * 更深的标题在按日期切的笔记里又不成边界，新内容会被并进上一条。
+     */
+    public int primaryLevel(String body, ChunkProfile profile) {
+        String[] lines = splitLines(body);
+        if (lines.length == 0) {
+            return -1;
+        }
+        return primaryLevel(boundaries(lines, markCode(lines)).values(), profile);
     }
 
     /** 最浅且出现 ≥2 次的标题级别为主切分级；一个都不够 2 次时退而取最浅的级别。 */

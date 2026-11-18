@@ -30,6 +30,10 @@ public final class BlockIdCodec {
     /** 块状态属性，与敏感标记同一行书写：{@code ku:7f3ka2mb status=deprecated}。draft 是缺省值，不写属性。 */
     public static final String ATTR_STATUS = "status";
 
+    /** 块作者属性：{@code ku:7f3ka2mb author=ai}。人写的块是缺省值，不写属性。 */
+    public static final String ATTR_AUTHOR = "author";
+    public static final String AUTHOR_AI = "ai";
+
     private static final Pattern ID_LINE = Pattern.compile(
             "^<!--\\s*ku:([a-z2-7]{8})((?:\\s+\\w+=(?:\"[^\"]*\"|\\S+))*)\\s*-->\\s*$");
     private static final Pattern ATTR = Pattern.compile("(\\w+)=(\"[^\"]*\"|\\S+)");
@@ -110,6 +114,22 @@ public final class BlockIdCodec {
             attrs.remove(ATTR_STATUS);
         } else {
             attrs.put(ATTR_STATUS, normalized);
+        }
+        return new IdLine(line.id(), attrs);
+    }
+
+    /** ID 行上的作者；没写就是人写的（缺省值不落盘，与 status=draft 同一约定）。 */
+    public static String authorOf(IdLine line) {
+        return line == null ? "" : line.attrs().getOrDefault(ATTR_AUTHOR, "");
+    }
+
+    /** 设置作者，其余属性原样保留；空值表示摘掉属性。 */
+    public static IdLine withAuthor(IdLine line, String author) {
+        Map<String, String> attrs = new LinkedHashMap<>(line.attrs());
+        if (author == null || author.isBlank()) {
+            attrs.remove(ATTR_AUTHOR);
+        } else {
+            attrs.put(ATTR_AUTHOR, author.strip());
         }
         return new IdLine(line.id(), attrs);
     }

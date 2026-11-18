@@ -51,6 +51,23 @@ public class VectorSearchFactory {
     }
 
     /**
+     * 只读获取 Lucene 向量检索服务：不抢写锁，读盘上已提交的索引。
+     * 独立 MCP 进程用，与桌面端/网页端同时运行也不互相影响。
+     */
+    public static synchronized LuceneVectorSearchService getLuceneServiceReadOnly() {
+        if (luceneService == null) {
+            Properties config = loadConfig();
+            String providerName = config.getProperty("vector.provider", "none").toLowerCase().trim();
+
+            if ("lucene".equals(providerName)) {
+                luceneService = new LuceneVectorSearchService();
+                luceneService.initializeReadOnly();
+            }
+        }
+        return luceneService;
+    }
+
+    /**
      * 重新创建服务（用于配置变更后刷新）
      */
     public static synchronized void refresh() {

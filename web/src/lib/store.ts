@@ -209,6 +209,7 @@ interface State {
   settingsOpen: boolean
   paletteOpen: boolean
   syncOpen: boolean
+  aiOpen: boolean
   newNoteOpen: boolean
   privateTarget: PrivateTarget | null
   blockDetail: BlockDetail | null
@@ -272,6 +273,7 @@ interface State {
   setSettings: (open: boolean) => void
   setPalette: (open: boolean) => void
   setSyncOpen: (open: boolean) => void
+  setAiOpen: (open: boolean) => void
   setNewNoteOpen: (open: boolean) => void
   setPrivateTarget: (t: PrivateTarget | null) => void
   setBlockDetail: (b: BlockDetail | null) => void
@@ -355,6 +357,7 @@ export const useStore = create<State>((set, get) => ({
   settingsOpen: false,
   paletteOpen: false,
   syncOpen: false,
+  aiOpen: false,
   newNoteOpen: false,
   privateTarget: null,
   blockDetail: null,
@@ -1099,6 +1102,9 @@ export const useStore = create<State>((set, get) => ({
   setSyncOpen(open) {
     set({ syncOpen: open })
     if (open) void api.syncStatus().then((s) => set({ syncStatus: s })).catch(() => undefined)
+  },
+  setAiOpen(open) {
+    set({ aiOpen: open })
   },
   setNewNoteOpen(open) {
     set({ newNoteOpen: open })

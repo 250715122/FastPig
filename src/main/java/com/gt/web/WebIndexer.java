@@ -73,6 +73,52 @@ public final class WebIndexer implements AutoCloseable {
         });
     }
 
+    /**
+     * 只读启动：给独立 MCP 进程用。不重建、不写索引，只读对端已提交的那一份。
+     *
+     * 与 {@link #start} 的区别只有两处：向量服务走只读初始化（不抢写锁），
+     * 以及任何情况下都不触发全量重建——重建会 clearAll，那会把对端正在读的索引清空。
+     */
+    public void startReadOnly(Path notesDir) {
+        worker.submit(() -> {
+            try {
+                String provider = AppConfig.getInstance().getString("vector.provider", "none");
+                if (!"lucene".equalsIgnoreCase(provider)) {
+                    state = "disabled";
+                    message = "vector.provider=" + provider + "，语义检索未启用";
+                    publishStatus();
+                    return;
+                }
+                if (!ModelManager.isModelDownloaded()) {
+                    state = "model-missing";
+                    message = "模型未下载，混合检索不可用；在桌面端下载模型后重启本进程";
+                    publishStatus();
+                    return;
+                }
+                state = "loading";
+                message = "正在加载向量模型…";
+                publishStatus();
+                EmbeddingService.getInstance().initialize();
+                service = VectorSearchFactory.getLuceneServiceReadOnly();
+                if (service == null || !service.isAvailable()) {
+                    state = "error";
+                    message = service == null ? "Lucene 服务未创建" : service.getErrorMessage();
+                    publishStatus();
+                    return;
+                }
+                service.setBlockRepository(blockRepository);
+                state = "ready";
+                message = "只读索引就绪";
+                publishStatus();
+            } catch (Exception e) {
+                state = "error";
+                message = e.getMessage() == null ? e.toString() : e.getMessage();
+                logger.error("[MCP] 只读索引初始化失败: {}", message, e);
+                publishStatus();
+            }
+        });
+    }
+
     private void initialize(Path notesDir) {
         String provider = AppConfig.getInstance().getString("vector.provider", "none");
         if (!"lucene".equalsIgnoreCase(provider)) {

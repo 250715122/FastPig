@@ -140,6 +140,51 @@ public final class WebAuth {
         return COOKIE + "=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + maxAgeSeconds;
     }
 
+    // ==================== agent 只读令牌 ====================
+
+    /**
+     * agent 令牌与登录会话是两套身份。
+     *
+     * 登录口令一交出去就是全权：能删笔记、改配置、触发云同步。所以给 agent 另发一把
+     * 只读令牌，它只能走 AI 作用域接口（见 WebMain 的路由守卫），读不到人用与敏感内容。
+     */
+    public boolean isAgent(HttpExchange ex) {
+        String expected = agentToken();
+        if (expected == null) {
+            return false;
+        }
+        String header = ex.getRequestHeaders().getFirst("Authorization");
+        if (header == null || !header.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return false;
+        }
+        String presented = header.substring(7).strip();
+        return !presented.isEmpty() && MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8), presented.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 生效的 agent 令牌；接口未启用或令牌还没生成时返回 null。 */
+    public static String agentToken() {
+        AppConfig config = AppConfig.getInstance();
+        if (!config.getBoolean(ConfigKeys.MCP_ENABLED)) {
+            return null;
+        }
+        String token = config.getString(ConfigKeys.MCP_TOKEN);
+        return token == null || token.isBlank() ? null : token;
+    }
+
+    /** 首次启用时生成令牌并落盘。令牌只回给调用方去展示，不写进日志。 */
+    public static String ensureAgentToken() {
+        AppConfig config = AppConfig.getInstance();
+        String existing = config.getString(ConfigKeys.MCP_TOKEN);
+        if (existing != null && !existing.isBlank()) {
+            return existing;
+        }
+        String token = newToken();
+        config.setString(ConfigKeys.MCP_TOKEN.key, token);
+        config.save();
+        return token;
+    }
+
     public String expiredCookieHeader() {
         return COOKIE + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
     }
