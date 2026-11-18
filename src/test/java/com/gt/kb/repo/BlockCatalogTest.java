@@ -1,7 +1,6 @@
 package com.gt.kb.repo;
 
 import com.gt.kb.model.BlockMeta;
-import com.gt.kb.model.BlockRef;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
 import org.junit.jupiter.api.AfterEach;
@@ -44,8 +43,8 @@ public class BlockCatalogTest {
                 startLine, startLine + 5, null, BlockMeta.EMPTY);
     }
 
-    private static List<String> ids(List<BlockRef> refs) {
-        return refs.stream().map(BlockRef::blockId).toList();
+    private static List<String> ids(List<BlockSummary> refs) {
+        return refs.stream().map(BlockSummary::blockId).toList();
     }
 
     @Test
@@ -140,9 +139,21 @@ public class BlockCatalogTest {
         catalog.replaceNote("mysql", List.of(
                 block("ku_bbbbbbbb", "mysql", "慢查询", 20),
                 block("ku_aaaaaaaa", "mysql", "索引", 1)));
-        List<BlockRef> all = catalog.searchByTitlePrefix("mysql", "", 50);
+        List<BlockSummary> all = catalog.searchByTitlePrefix("mysql", "", 50);
         assertEquals(List.of("ku_aaaaaaaa", "ku_bbbbbbbb"), ids(all));
         assertEquals(List.of("ku_aaaaaaaa"), ids(catalog.searchByTitlePrefix("mysql", "", 1)));
+    }
+
+    @Test
+    public void prefixHitsCarryTitleAndLineForDirectJump() {
+        catalog.replaceNote("mysql", List.of(block("ku_aaaaaaaa", "mysql", "索引", 12)));
+        List<BlockSummary> hits = catalog.searchByTitlePrefix("mysql", "sy", 10);
+        assertEquals(1, hits.size());
+        BlockSummary hit = hits.get(0);
+        assertEquals("索引", hit.title());
+        assertEquals("mysql", hit.noteKey());
+        assertEquals(12, hit.startLine());
+        assertEquals(17, hit.endLine());
     }
 
     @Test

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { api } from '../lib/api'
-import type { Suggestion } from '../lib/types'
+import type { BlockSummary, Suggestion } from '../lib/types'
 
 interface Item {
   id: string
@@ -25,9 +25,12 @@ export default function CommandPalette() {
   const [q, setQ] = useState('')
   const [cursor, setCursor] = useState(0)
   const [sugg, setSugg] = useState<Suggestion[]>([])
+  const [blockSugg, setBlockSugg] = useState<BlockSummary[]>([])
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const timer = useRef<number | null>(null)
+  // 分隔符可配置，留空即关掉块直达；切分规则由后端统一执行，这里只判断要不要多问一次
+  const separator = config?.items.find((i) => i.key === 'search.block.separator')?.value ?? ''
 
   useEffect(() => {
     inputRef.current?.focus()
@@ -38,18 +41,29 @@ export default function CommandPalette() {
     const text = q.trim()
     if (!text) {
       setSugg([])
+      setBlockSugg([])
       return
     }
+    let stale = false
     timer.current = window.setTimeout(() => {
       void api
         .suggest(text)
-        .then(setSugg)
-        .catch(() => setSugg([]))
+        .then((r) => { if (!stale) setSugg(r) })
+        .catch(() => { if (!stale) setSugg([]) })
+      if (separator && text.includes(separator)) {
+        void api
+          .suggestBlocks(text)
+          .then((r) => { if (!stale) setBlockSugg(r) })
+          .catch(() => { if (!stale) setBlockSugg([]) })
+      } else {
+        setBlockSugg([])
+      }
     }, 140)
     return () => {
+      stale = true
       if (timer.current !== null) window.clearTimeout(timer.current)
     }
-  }, [q])
+  }, [q, separator])
 
   const items = useMemo<Item[]>(() => {
     const s = useStore.getState()
@@ -338,13 +352,24 @@ export default function CommandPalette() {
         ]
       : []
 
+    // 「key/前缀」命中的块压在最上：回车直接开笔记并跳到块，而不是发起一次检索
+    const blockItems: Item[] = blockSugg.map((b) => ({
+      id: `block:${b.blockId}`,
+      group: '块前缀直达',
+      icon: 'zap',
+      title: b.title || '（无标题块）',
+      sub: `${b.noteKey} · 第 ${b.startLine} 行 · ${b.blockId}`,
+      kw: b.blockId,
+      run: act(() => void s.openBlock(b.blockId)),
+    }))
+
     // 前缀直达是 FastPig 的主路径：命中时压在「检索」之上，回车直接开笔记而不是发起搜索。
     const direct = noteItems.filter((it) => it.group !== '相关笔记')
     const related = noteItems.filter((it) => it.group === '相关笔记')
-    return direct.length
-      ? [...direct, ...searchItem, ...related, ...matchedCmds]
-      : [...searchItem, ...related, ...matchedCmds]
-  }, [q, notes, sugg, setPalette, detail, theme, config, indexStatus, unlockedKeys])
+    const head = blockItems.length ? blockItems : direct
+    const tail = blockItems.length ? [...direct, ...searchItem, ...related] : [...searchItem, ...related]
+    return head.length ? [...head, ...tail, ...matchedCmds] : [...tail, ...matchedCmds]
+  }, [q, notes, sugg, blockSugg, setPalette, detail, theme, config, indexStatus, unlockedKeys])
 
   useEffect(() => setCursor(0), [q])
 
@@ -389,7 +414,7 @@ export default function CommandPalette() {
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="敲命令、笔记 key 或拼音前缀…"
+            placeholder="敲命令、笔记 key、拼音前缀，或 key/块前缀…"
             aria-label="命令面板输入"
             autoComplete="off"
             spellCheck={false}

@@ -26,6 +26,14 @@ public interface BlockRepository {
      */
     List<BlockSummary> listBlockSummaries(String noteKey);
 
+    /**
+     * 拼音/英文前缀直达块，供首行「key/前缀」联想使用。
+     *
+     * 与 {@link #listBlockSummaries} 一样读派生目录，但匹配的是标题拼音的首字母段与全拼段，
+     * 所以 "sy" 与 "suoyin" 命中同一批块。noteKey 为 null 或空串表示跨全部笔记。
+     */
+    List<BlockSummary> searchBlockTitlePrefix(String noteKey, String prefix, int limit);
+
     /** 每篇笔记的块数，一次取全量，供目录刷新时标注块数量。 */
     Map<String, Integer> blockCounts();
 

@@ -1,6 +1,5 @@
 package com.gt.kb.repo;
 
-import com.gt.kb.model.BlockRef;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.text.PinyinInitials;
@@ -157,20 +156,23 @@ public class BlockCatalog implements AutoCloseable {
     /**
      * 拼音/英文前缀直达。首字母段与全拼段都参与匹配，所以 "sy" 和 "suoyin" 命中同一批块。
      *
+     * 返回带标题与行号的 {@link BlockSummary}，调用方可以直接渲染候选并跳转，不必再回查一次。
+     *
      * @param noteKey 限定笔记；null 或空串表示跨全部笔记
      * @param prefix  前缀，大小写不敏感；空串返回全部
      */
-    public synchronized List<BlockRef> searchByTitlePrefix(String noteKey, String prefix, int limit) {
+    public synchronized List<BlockSummary> searchByTitlePrefix(String noteKey, String prefix, int limit) {
         boolean scoped = noteKey != null && !noteKey.isEmpty();
         String p = prefix == null ? "" : prefix.strip().toLowerCase();
-        StringBuilder sql = new StringBuilder("SELECT note_key, block_id FROM kb_blocks WHERE ");
+        StringBuilder sql = new StringBuilder(
+                "SELECT block_id, note_key, title, level, start_line, end_line FROM kb_blocks WHERE ");
         if (scoped) {
             sql.append("note_key = ? AND ");
         }
         sql.append("(title_pinyin LIKE ? ESCAPE '\\' OR title_pinyin LIKE ? ESCAPE '\\')")
                 .append(" ORDER BY note_key, start_line LIMIT ?");
 
-        List<BlockRef> out = new ArrayList<>();
+        List<BlockSummary> out = new ArrayList<>();
         try (PreparedStatement ps = connection().prepareStatement(sql.toString())) {
             int i = 1;
             if (scoped) {
@@ -182,7 +184,8 @@ public class BlockCatalog implements AutoCloseable {
             ps.setInt(i, Math.max(1, limit));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    out.add(new BlockRef(rs.getString(1), rs.getString(2)));
+                    out.add(new BlockSummary(rs.getString(1), rs.getString(2), rs.getString(3),
+                            rs.getInt(4), rs.getInt(5), rs.getInt(6)));
                 }
             }
         } catch (SQLException e) {

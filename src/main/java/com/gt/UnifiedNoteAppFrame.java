@@ -188,6 +188,8 @@ public class UnifiedNoteAppFrame extends JFrame {
     private final JList<String> suggestList = new JList<>(suggestModel);
     private JScrollPane suggestScrollPane; // 补全面板滚动容器
     private int suggestSelectedIndex = -1;
+    // 与 suggestModel 同下标：非空表示这一轮联想是「key/前缀」的块候选，回车走跳块而不是开笔记
+    private final List<com.gt.kb.model.BlockSummary> suggestBlockHits = new ArrayList<>();
     // 去除左侧结果列表，以输入联想替代
 
     // 去除标签与独立标题编辑，仅保留正文编辑区
@@ -2258,7 +2260,13 @@ public class UnifiedNoteAppFrame extends JFrame {
         logger.debug("[updateSuggestions] q='{}', isVectorTrigger={}", q, VectorSearchManager.isVectorSearchTrigger(q));
         
         if (q.isEmpty()) { suggestPopup.setVisible(false); return; }
-        
+
+        // 块直达必须排在向量检索之前：isVectorSearchTrigger 对任何不以 : 开头的输入都返回 true，
+        // 放在后面就永远轮不到。只有真命中块候选才拦截，没命中仍走原来的向量检索/笔记联想。
+        if (showBlockSuggestions(q, firstNl)) {
+            return;
+        }
+
         // 检查是否为向量检索触发（直接输入触发，: 或 ： 开头不触发）
         if (VectorSearchManager.isVectorSearchTrigger(q)) {
             logger.debug("[updateSuggestions] 触发向量检索分支, q='{}'", q);
@@ -2267,50 +2275,94 @@ public class UnifiedNoteAppFrame extends JFrame {
             VectorSearchManager.getInstance().onInputChanged(q, bodyArea);
             return;
         }
-        
+
         // 快捷命令匹配：去掉 : 或 ： 前缀
         String searchKey = q;
         if (q.startsWith(":") || q.startsWith("：")) {
             searchKey = q.substring(1);
         }
-        
+
         // 普通首字母/前缀匹配
         // 优先 key 前缀，无结果再按描述包含
         List<NoteDto> list = repository.searchByKeyPrefix(searchKey, 20);
         if (list.isEmpty()) list = repository.searchByDescContains(searchKey, 20);
         suggestModel.clear();
+        suggestBlockHits.clear();
         for (NoteDto n : list){
             String key = (n.key!=null?n.key:"");
             String desc = (n.desc!=null?n.desc: n.title!=null?n.title:"");
             suggestModel.addElement(key + (key.isEmpty()? "": " ") + desc);
         }
-        if (suggestModel.size()>0){
-            // 如果只剩一项，自动选中它
-            if (suggestModel.size() == 1) {
-                suggestSelectedIndex = 0;
-                suggestList.setSelectedIndex(0);
-                suggestList.ensureIndexIsVisible(0);
-            }
-            try{
-                // 在正文首行下方显示
-                Rectangle r = bodyArea.modelToView(Math.min(firstNl>=0? firstNl : bodyArea.getText().length(), bodyArea.getCaretPosition()));
-                if (r == null) r = new Rectangle(0, 0, 400, bodyArea.getFontMetrics(bodyArea.getFont()).getHeight());
-                suggestPopup.show(bodyArea, 0, r.y + r.height);
-                javax.swing.SwingUtilities.invokeLater(() -> bodyArea.requestFocusInWindow());
-            }catch(Exception ignored){}
-        }else{
-            suggestPopup.setVisible(false);
+        showSuggestPopup(firstNl);
+    }
+
+    /**
+     * 「key/前缀」直达块：分隔符左边必须精确命中一篇未删除、非私密的笔记，且真的查到块候选，
+     * 才弹出联想并返回 true。返回 false 时不改任何状态，调用方继续走向量检索或笔记联想，
+     * 所以描述里本来就带斜杠的笔记、以及没匹配上的前缀都不受影响。
+     */
+    private boolean showBlockSuggestions(String q, int firstNl) {
+        String separator = AppConfig.getInstance().getString(ConfigKeys.SEARCH_BLOCK_SEPARATOR);
+        var blockQuery = com.gt.kb.search.BlockPrefixQuery.parse(q, separator);
+        if (blockQuery.isEmpty()) {
+            return false;
         }
+        NoteDto owner = repository.findByKey(blockQuery.get().noteKey());
+        if (owner == null || owner.deleted || owner.encrypted || owner.key == null) {
+            return false;
+        }
+        int limit = AppConfig.getInstance().getInt(ConfigKeys.SEARCH_BLOCK_PREFIX_LIMIT);
+        List<com.gt.kb.model.BlockSummary> hits = noteService.blockRepository()
+                .searchBlockTitlePrefix(owner.key, blockQuery.get().prefix(), limit);
+        if (hits.isEmpty()) {
+            return false;
+        }
+        suggestModel.clear();
+        suggestBlockHits.clear();
+        for (com.gt.kb.model.BlockSummary b : hits) {
+            String title = b.title() == null || b.title().isEmpty() ? "（无标题块）" : b.title();
+            suggestModel.addElement(title + "  · 第 " + b.startLine() + " 行");
+            suggestBlockHits.add(b);
+        }
+        showSuggestPopup(firstNl);
+        return true;
+    }
+
+    /** 联想候选非空时在首行下方弹出，只剩一项就自动选中；空则收起。 */
+    private void showSuggestPopup(int firstNl) {
+        if (suggestModel.size() == 0) {
+            suggestPopup.setVisible(false);
+            return;
+        }
+        if (suggestModel.size() == 1) {
+            suggestSelectedIndex = 0;
+            suggestList.setSelectedIndex(0);
+            suggestList.ensureIndexIsVisible(0);
+        }
+        try{
+            // 在正文首行下方显示
+            Rectangle r = bodyArea.modelToView(Math.min(firstNl>=0? firstNl : bodyArea.getText().length(), bodyArea.getCaretPosition()));
+            if (r == null) r = new Rectangle(0, 0, 400, bodyArea.getFontMetrics(bodyArea.getFont()).getHeight());
+            suggestPopup.show(bodyArea, 0, r.y + r.height);
+            javax.swing.SwingUtilities.invokeLater(() -> bodyArea.requestFocusInWindow());
+        }catch(Exception ignored){}
     }
 
     private void applySuggestion(){
-        String s;
-        if (suggestSelectedIndex >= 0 && suggestSelectedIndex < suggestModel.size()) {
-            s = suggestModel.get(suggestSelectedIndex);
-        } else {
-            s = suggestModel.size()>0 ? suggestModel.get(0) : null;
+        int idx = suggestSelectedIndex >= 0 && suggestSelectedIndex < suggestModel.size()
+                ? suggestSelectedIndex
+                : (suggestModel.size() > 0 ? 0 : -1);
+        if (idx < 0) return;
+        // 块候选：开笔记并跳到块所在行，首行由 openNoteAndJumpToH1 清掉
+        if (!suggestBlockHits.isEmpty()) {
+            com.gt.kb.model.BlockSummary b = suggestBlockHits.get(idx);
+            suggestPopup.setVisible(false);
+            suggestSelectedIndex = -1;
+            openNoteAndJumpToBlock(b.noteKey(), b.blockId(), b.startLine());
+            return;
         }
-        if (s==null || s.trim().isEmpty()) return;
+        String s = suggestModel.get(idx);
+        if (s.trim().isEmpty()) return;
         String key; String desc = "";
         int sp = s.indexOf(' ');
         if (sp > 0) { key = s.substring(0, sp).trim(); desc = s.substring(sp+1).trim(); }

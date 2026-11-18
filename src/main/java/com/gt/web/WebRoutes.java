@@ -147,6 +147,8 @@ public final class WebRoutes {
             WebHttp.json(ex, 200, ctx.search(q.get("q"), q.getOrDefault("tier", "human"), q));
         });
         router.get("/api/suggest", (ex, p) -> WebHttp.json(ex, 200, ctx.suggest(WebHttp.param(ex, "prefix", ""))));
+        router.get("/api/suggest-blocks", (ex, p) ->
+                WebHttp.json(ex, 200, ctx.suggestBlocks(WebHttp.param(ex, "q", ""))));
 
         // ===== 配置 / 同步 / 索引 =====
         router.get("/api/config", (ex, p) -> WebHttp.json(ex, 200, ctx.config()));

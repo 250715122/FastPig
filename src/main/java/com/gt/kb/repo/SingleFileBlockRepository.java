@@ -75,6 +75,11 @@ public class SingleFileBlockRepository implements BlockRepository, AutoCloseable
     }
 
     @Override
+    public List<BlockSummary> searchBlockTitlePrefix(String noteKey, String prefix, int limit) {
+        return catalog.searchByTitlePrefix(noteKey, prefix, limit);
+    }
+
+    @Override
     public Map<String, Integer> blockCounts() {
         return catalog.countByNote();
     }

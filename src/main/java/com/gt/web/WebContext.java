@@ -24,6 +24,7 @@ import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.AiInbox;
 import com.gt.kb.repo.BlockLocation;
 import com.gt.kb.repo.SearchLog;
+import com.gt.kb.search.BlockPrefixQuery;
 import com.gt.kb.search.SearchFilter;
 import com.gt.kb.search.SearchProfile;
 import com.gt.service.NoteService;
@@ -513,6 +514,27 @@ public final class WebContext implements AutoCloseable {
                     n.encrypted, counts.getOrDefault(n.key, 0), match));
         }
         return out;
+    }
+
+    /**
+     * 首行「key/前缀」直达块。分隔符与候选条数走配置，切分规则与桌面端共用 {@link BlockPrefixQuery}。
+     *
+     * key 必须精确命中一篇未删除的笔记，否则返回空列表，让前端退回普通的笔记联想——
+     * 描述里本来就带斜杠的笔记因此不受影响。私密笔记不给候选：正文是密文，
+     * 块目录里没有可用标题，列出来也只是空壳。
+     */
+    public List<BlockSummary> suggestBlocks(String text) {
+        String separator = AppConfig.getInstance().getString(ConfigKeys.SEARCH_BLOCK_SEPARATOR);
+        var parsed = BlockPrefixQuery.parse(text, separator);
+        if (parsed.isEmpty()) {
+            return List.of();
+        }
+        NoteDto n = repository.findByKey(parsed.get().noteKey());
+        if (n == null || n.deleted || n.encrypted || n.key == null) {
+            return List.of();
+        }
+        int limit = AppConfig.getInstance().getInt(ConfigKeys.SEARCH_BLOCK_PREFIX_LIMIT);
+        return service.blockRepository().searchBlockTitlePrefix(n.key, parsed.get().prefix(), limit);
     }
 
     // ==================== AI 作用域（agent 令牌与 MCP 工具共用） ====================

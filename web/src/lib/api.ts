@@ -145,6 +145,7 @@ export const api = {
     return request<SearchResponse>(`/api/search?${params.toString()}`)
   },
   suggest: (prefix: string) => request<Suggestion[]>(`/api/suggest?prefix=${enc(prefix)}`),
+  suggestBlocks: (q: string) => request<BlockSummary[]>(`/api/suggest-blocks?q=${enc(q)}`),
 
   config: () => request<ConfigResponse>('/api/config'),
   updateConfig: (changes: Record<string, string>, master?: { salt: string; verifier: string }) =>

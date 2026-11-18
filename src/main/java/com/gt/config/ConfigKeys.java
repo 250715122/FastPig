@@ -44,6 +44,9 @@ public enum ConfigKeys {
     SEARCH_AI_PER_NOTE("search.ai.per.note", 3, 0, 50, Category.SEARCH, false, "AI 每篇配额（0=不限）"),
     SEARCH_AI_CANDIDATES("search.ai.candidates", 40, 5, 1000, Category.SEARCH, false, "AI 每通道候选数"),
     SEARCH_RRF_K("search.rrf.k", 60, 1, 1000, Category.SEARCH, false, "RRF 平滑常数 k"),
+    // 首行写「key/前缀」直达该笔记的知识块；分隔符留空即关掉这条通道，回到只按笔记联想。
+    SEARCH_BLOCK_SEPARATOR("search.block.separator", "/", null, null, Category.SEARCH, false, "块前缀直达分隔符（留空关闭）"),
+    SEARCH_BLOCK_PREFIX_LIMIT("search.block.prefix.limit", 20, 1, 200, Category.SEARCH, false, "块前缀直达候选条数"),
     // 精确通道 minShouldMatch=1，查询里任一 ASCII 串命中即入榜；口语化查询中的
     // commit/starrocks 这类普通词会拉进大量弱相关文档，权重必须低于 BM25 与向量。
     SEARCH_RRF_WEIGHT_EXACT("search.rrf.weight.exact", 0.75, 0.0, 10.0, Category.SEARCH, false, "精确通道权重"),
