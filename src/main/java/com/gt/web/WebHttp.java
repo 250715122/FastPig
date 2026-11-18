@@ -3,11 +3,13 @@ package com.gt.web;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonSyntaxException;
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -185,8 +187,115 @@ public final class WebHttp {
         }
     }
 
+    /**
+     * 请求是否经过反向代理转发。判据是转发头的存在，而不是对端地址：
+     * 代理跑在本机时所有外网请求的对端都是回环，只看地址会把它们全当成本机直连。
+     */
+    public static boolean isProxied(HttpExchange ex) {
+        Headers h = ex.getRequestHeaders();
+        return h.containsKey("X-Forwarded-For") || h.containsKey("X-Real-IP") || h.containsKey("Forwarded");
+    }
+
+    /**
+     * 限速与审计用的客户端地址。
+     *
+     * 只有「对端是回环 + 带转发头」才采信头里的地址——这正是本机反向代理的形态。
+     * 对端不是回环时一律用 socket 地址，否则外部攻击者伪造一个头就能绕过按 IP 的失败锁定。
+     * 代价是本机进程可以伪造头来换 key，但能连上回环端口的前提是已经在这台机器上。
+     */
     public static String clientIp(HttpExchange ex) {
-        return ex.getRemoteAddress().getAddress().getHostAddress();
+        InetAddress peer = ex.getRemoteAddress().getAddress();
+        if (peer.isLoopbackAddress() && isProxied(ex)) {
+            String forwarded = forwardedClient(ex.getRequestHeaders());
+            if (forwarded != null) {
+                return forwarded;
+            }
+        }
+        return peer.getHostAddress();
+    }
+
+    /** 依次试 X-Real-IP、X-Forwarded-For 最左一跳、Forwarded 的 for=；都拿不到合法 IP 就返回 null。 */
+    private static String forwardedClient(Headers h) {
+        String real = saneIp(h.getFirst("X-Real-IP"));
+        if (real != null) {
+            return real;
+        }
+        String chain = h.getFirst("X-Forwarded-For");
+        if (chain != null) {
+            String first = saneIp(chain.split(",")[0]);
+            if (first != null) {
+                return first;
+            }
+        }
+        String forwarded = h.getFirst("Forwarded");
+        if (forwarded != null) {
+            for (String element : forwarded.split(",")) {
+                for (String pair : element.split(";")) {
+                    String t = pair.strip();
+                    if (t.regionMatches(true, 0, "for=", 0, 4)) {
+                        String v = fromForValue(t.substring(4).strip());
+                        if (v != null) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** for= 的值可能带引号、方括号包 IPv6、或跟端口。 */
+    private static String fromForValue(String raw) {
+        String v = raw;
+        if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+            v = v.substring(1, v.length() - 1);
+        }
+        if (v.startsWith("[")) {
+            int close = v.indexOf(']');
+            return close > 0 ? saneIp(v.substring(0, close + 1)) : null;
+        }
+        int colon = v.lastIndexOf(':');
+        if (colon > 0 && v.indexOf(':') == colon) {
+            v = v.substring(0, colon);
+        }
+        return saneIp(v);
+    }
+
+    /**
+     * 只接受 IP 字面量。主机名一律拒掉：既避免把任意字符串当成限速 key，
+     * 也避免 InetAddress.getByName 对头里的内容发起 DNS 解析。
+     */
+    private static String saneIp(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String v = raw.strip();
+        if (v.isEmpty()) {
+            return null;
+        }
+        if (v.indexOf(':') >= 0) {
+            if (v.startsWith("[") && v.endsWith("]")) {
+                v = v.substring(1, v.length() - 1);
+            }
+            int zone = v.indexOf('%');
+            if (zone >= 0) {
+                v = v.substring(0, zone);
+            }
+            return v.indexOf(':') >= 0 && v.matches("[0-9a-fA-F:.]+") ? v : null;
+        }
+        String[] parts = v.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3 || !p.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                return null;
+            }
+            if (Integer.parseInt(p) > 255) {
+                return null;
+            }
+        }
+        return v;
     }
 
     public static String decode(String value) {

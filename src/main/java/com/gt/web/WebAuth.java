@@ -19,7 +19,8 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 单用户登录：口令只存 PBKDF2 校验值，会话走 HttpOnly + SameSite=Strict cookie。
  *
- * 首次设置口令只接受回环地址，避免局域网里别人抢先把口令设成他自己的。
+ * 首次设置口令只接受本机直连（回环对端且不带转发头），避免局域网里别人抢先把口令设成他自己的，
+ * 也避免经本机反向代理转发进来的外网请求被误判成本机。
  * 这个口令与坚果云口令、笔记主密码相互独立。
  */
 public final class WebAuth {
@@ -48,8 +49,12 @@ public final class WebAuth {
         return configuredHash() == null;
     }
 
+    /**
+     * 是否本机直连。带转发头就不算——本机反向代理会把所有外网请求的对端地址变成回环，
+     * 只看地址会让外网访客也能通过「首次设置口令仅回环」这道闸，抢在主人之前接管实例。
+     */
     public boolean isLoopback(HttpExchange ex) {
-        return ex.getRemoteAddress().getAddress().isLoopbackAddress();
+        return ex.getRemoteAddress().getAddress().isLoopbackAddress() && !WebHttp.isProxied(ex);
     }
 
     /** 首次设置口令。仅回环地址且尚未设置时可用。 */
