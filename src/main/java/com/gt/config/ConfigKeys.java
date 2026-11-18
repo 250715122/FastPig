@@ -40,8 +40,9 @@ public enum ConfigKeys {
     SEARCH_HUMAN_PER_NOTE("search.human.per.note", 3, 1, 50, Category.SEARCH, false, "每篇笔记结果配额"),
     SEARCH_HUMAN_CANDIDATES("search.human.candidates", 40, 5, 500, Category.SEARCH, false, "人档位每通道候选数"),
     SEARCH_AI_TOPK("search.ai.topk", 10, 1, 200, Category.SEARCH, false, "AI 返回条数"),
-    SEARCH_AI_PER_NOTE("search.ai.per.note", 0, 0, 50, Category.SEARCH, false, "AI 每篇配额（0=不限）"),
-    SEARCH_AI_CANDIDATES("search.ai.candidates", 100, 5, 1000, Category.SEARCH, false, "AI 每通道候选数"),
+    // 不限配额时，一篇几百块的长日志能独占全部返回条数，agent 拿到的是一篇的碎片而非多个来源。
+    SEARCH_AI_PER_NOTE("search.ai.per.note", 3, 0, 50, Category.SEARCH, false, "AI 每篇配额（0=不限）"),
+    SEARCH_AI_CANDIDATES("search.ai.candidates", 40, 5, 1000, Category.SEARCH, false, "AI 每通道候选数"),
     SEARCH_RRF_K("search.rrf.k", 60, 1, 1000, Category.SEARCH, false, "RRF 平滑常数 k"),
     // 精确通道 minShouldMatch=1，查询里任一 ASCII 串命中即入榜；口语化查询中的
     // commit/starrocks 这类普通词会拉进大量弱相关文档，权重必须低于 BM25 与向量。
