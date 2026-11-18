@@ -166,7 +166,9 @@ public final class WebMain {
                     o.password = arg.substring(15);
                 } else if (arg.equals("--help") || arg.equals("-h")) {
                     System.out.println("用法: java -cp FastPig.jar com.gt.web.WebMain [--base=目录] [--port=8787] "
-                            + "[--bind=0.0.0.0] [--web-password=口令]");
+                            + "[--bind=127.0.0.1] [--web-password=口令]\n"
+                            + "  默认只监听回环。要局域网访问用 --bind=0.0.0.0；要外网访问请让反向代理终止 TLS\n"
+                            + "  后转发到回环，不要把本服务的明文 HTTP 端口直接暴露到公网。");
                     System.exit(0);
                 }
             }

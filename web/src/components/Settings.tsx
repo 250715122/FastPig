@@ -479,7 +479,11 @@ export default function Settings() {
   }
 
   const web = config?.web
-  const lanUrl = web ? `http://${web.bind === '0.0.0.0' ? '<本机局域网 IP>' : web.bind}:${web.port}` : ''
+  // 绑到具体局域网 IP 也算对外监听，不能只在恰好等于 0.0.0.0 时才告警
+  const loopbackBind = web ? ['127.0.0.1', 'localhost', '::1'].includes(web.bind) : true
+  const lanUrl = web
+    ? `http://${web.bind === '0.0.0.0' || web.bind === '::' ? '<本机局域网 IP>' : web.bind}:${web.port}`
+    : ''
 
   return (
     <div className="overlay" onClick={() => setSettings(false)}>
@@ -534,18 +538,30 @@ export default function Settings() {
                         </div>
                       </div>
                     </div>
-                    {web.bind === '0.0.0.0' ? (
+                    {!loopbackBind ? (
                       <div className="callout warn">
                         <Icon name="alert" size={15} />
                         <div>
-                          <b>局域网可访问</b>
+                          <b>对外监听中 · 明文 HTTP</b>
                           <div>
-                            同一网段的设备都能打开登录页。未加密笔记里的口令、连接串会以明文经过 HTTP 传输，
-                            含凭据的笔记请启用端到端加密，或把监听地址改回 127.0.0.1。
+                            同一网段的设备都能打开登录页，登录口令、会话 cookie 与未加密笔记正文都以明文经过链路。
+                            含凭据的笔记请启用端到端加密。<b>要外网访问，请让反向代理（Caddy/nginx）终止 TLS
+                            后转发到 127.0.0.1，不要把本端口直接暴露到公网</b>；只需本机用就把监听地址改回 127.0.0.1。
                           </div>
                         </div>
                       </div>
-                    ) : null}
+                    ) : (
+                      <div className="callout info">
+                        <Icon name="shield" size={15} />
+                        <div>
+                          <b>仅本机可访问</b>
+                          <div>
+                            这是默认值。手机或外网访问请让反向代理终止 TLS 后转发到这里，
+                            或改用组网隧道；直接把监听地址改成 0.0.0.0 只会得到明文 HTTP。
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : null}
 

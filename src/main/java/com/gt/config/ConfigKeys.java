@@ -92,7 +92,9 @@ public enum ConfigKeys {
 
     // ===== 网页端 =====
     WEB_ENABLED("web.enabled", false, null, null, Category.WEB, false, "启用网页端"),
-    WEB_BIND("web.bind", "0.0.0.0", null, null, Category.WEB, false, "监听地址（0.0.0.0=局域网可访问）"),
+    // 默认只监听回环：服务本身是明文 HTTP，直接对外等于把口令和会话 cookie 交给链路。
+    // 要局域网/外网访问必须显式改这里，外网请由反向代理终止 TLS 后转发到回环。
+    WEB_BIND("web.bind", "127.0.0.1", null, null, Category.WEB, false, "监听地址（默认仅本机；0.0.0.0=局域网可访问）"),
     WEB_PORT("web.port", 8787, 1024, 65535, Category.WEB, false, "端口"),
     WEB_SESSION_TTL("web.session.ttl", 720, 5, 10080, Category.WEB, false, "登录会话有效期（分钟）"),
     // 默认关闭：桌面端与网页端同时上传会互相抢版本，需要谁同步由用户显式指定

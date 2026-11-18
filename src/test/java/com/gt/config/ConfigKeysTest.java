@@ -70,4 +70,19 @@ public class ConfigKeysTest {
         assertEquals(512, ((Number) ConfigKeys.MODEL_MAX_TOKENS.max).intValue());
         assertTrue(ConfigKeys.MODEL_MAX_TOKENS.needsReindex);
     }
+
+    /**
+     * 网页端是明文 HTTP，口令与会话 cookie 都经链路传输，所以默认必须只监听回环。
+     * 改回 0.0.0.0 会让「装上就暴露在整个网段」重新成为默认行为，属于安全回退。
+     */
+    @Test
+    public void webBindDefaultsToLoopback() {
+        assertEquals("127.0.0.1", ConfigKeys.WEB_BIND.def);
+    }
+
+    /** 网页端默认不开，要显式启用；与回环默认一起构成「不主动暴露」的两道闸。 */
+    @Test
+    public void webIsDisabledByDefault() {
+        assertEquals(false, ConfigKeys.WEB_ENABLED.def);
+    }
 }
