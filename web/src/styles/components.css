@@ -812,6 +812,21 @@ button.chip.on {
   flex: 1;
 }
 
+/* 极窄屏：动作区放不下时换行，按钮均分一行，主操作不再被裁（390 起一行放得下） */
+@media (max-width: 380px) {
+  .modal-foot {
+    flex-wrap: wrap;
+  }
+
+  .modal-foot .spacer {
+    display: none;
+  }
+
+  .modal-foot .btn {
+    flex: 1 1 auto;
+  }
+}
+
 .form-grid {
   display: grid;
   gap: 14px;
@@ -1525,6 +1540,140 @@ button.chip.on {
   padding-left: 36px;
   font-size: 11.5px;
   color: var(--faint);
+}
+
+/* ===== 体检 ===== */
+.health-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.health-meta b {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.health-list {
+  padding: 6px 8px 20px;
+}
+
+.health-section {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.health-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 6px 3px;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.health-head:hover {
+  color: var(--cyan);
+}
+
+.health-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.health-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.health-count.has {
+  color: var(--amber);
+}
+
+.health-summary {
+  padding: 0 6px 6px 23px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.health-findings {
+  padding: 0 0 8px;
+}
+
+.health-item {
+  padding: 5px 6px 6px 23px;
+  border-radius: var(--r-sm);
+}
+
+.health-item:hover {
+  background: var(--surface-2);
+}
+
+.health-jump {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.health-jump code {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--cyan);
+}
+
+.health-jump .nk {
+  flex: none;
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.health-jump .tt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.health-jump .ln {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--faint);
+}
+
+.health-detail {
+  padding: 2px 0 0 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.health-item .chip {
+  margin-top: 4px;
+  font-size: 10px;
+  padding: 2px 7px;
 }
 
 /* ===== 检索结果 ===== */

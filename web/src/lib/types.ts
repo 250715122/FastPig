@@ -85,6 +85,70 @@ export interface BlockDetail {
   author: string
   /** AI 当前能不能直接改写这一块（总开关 + 归属 + 逐条授权算出来的结果）。 */
   aiWritable: boolean
+  /** 分级敏感度：none/medium/high。secret 更强，单独走 secret 字段。 */
+  sensitivity: string
+  /** 块类型；空串表示继承所属笔记的 noteType。 */
+  type: string
+  /** 适用范围（自由文本），空串表示不限。 */
+  scope: string
+  /** 取代者块 ID，空串表示没标取代关系。 */
+  supersededBy: string
+  /** 结构化来源块 ID。 */
+  sources: string[]
+}
+
+/** 块治理属性的一次性修改；字段缺省表示不改，空串/空数组表示摘掉。 */
+export interface BlockAttrsPatch {
+  type?: string
+  scope?: string
+  supersededBy?: string
+  sources?: string[]
+}
+
+export interface SensitiveHit {
+  rule: string
+  level: string
+  /** 已按规则打码的命中样例，可以直接展示。 */
+  sample: string
+  start: number
+  end: number
+}
+
+/** 敏感扫描的一条命中：scanned 是这次扫出来的，marked 是笔记里已标的，effective 取两者更强。 */
+export interface SensitiveFinding {
+  blockId: string
+  title: string
+  startLine: number
+  endLine: number
+  scanned: string
+  marked: string
+  effective: string
+  hits: SensitiveHit[]
+}
+
+export interface BlockHistoryEntry {
+  id: number
+  blockId: string
+  noteKey: string
+  savedAt: number
+  noteVersion: number
+  title: string
+  body: string
+  type: string
+  status: string
+  scope: string
+  supersededBy: string
+  sources: string[]
+  sensitivity: string
+}
+
+export interface BlockRollbackOutcome {
+  changed: boolean
+  noteKey: string
+  blockId: string
+  version: number
+  title: string
+  message: string
 }
 
 export interface Suggestion {
@@ -110,9 +174,14 @@ export interface SearchHit {
   startLine: number
   content: string
   status: string | null
+  supersededBy: string | null
+  scope: string | null
+  sources: string[]
   updatedAt: number
   channels: Channel[]
   score: number
+  /** local=本机知识库，其余是 kb.sources 挂载的只读知识源别名 */
+  source: string
 }
 
 export interface SearchResponse {
@@ -187,6 +256,8 @@ export interface ConfigItem {
   min: number | null
   max: number | null
   needsReindex: boolean
+  /** 值已遮蔽，真值要经 /api/config/secret 单独取回 */
+  secret: boolean
 }
 
 export interface IndexStatus {
@@ -233,8 +304,6 @@ export interface ConfigResponse {
   items: ConfigItem[]
   categories: string[]
   masterPasswordSet: boolean
-  masterSalt: string
-  masterVerifier: string
   web: WebInfo
   index: IndexStatus
 }
@@ -265,6 +334,7 @@ export interface AuthStatus {
   setupRequired: boolean
   loopback: boolean
   masterPasswordSet: boolean
+  passwordMinLength: number
 }
 
 export interface DeleteOutcome {
@@ -386,4 +456,31 @@ export interface AiFeedback {
   verdict: string
   comment: string | null
   actor: string
+}
+
+export interface HealthFinding {
+  blockId: string
+  noteKey: string
+  title: string
+  startLine: number
+  otherBlockId: string | null
+  otherNoteKey: string | null
+  otherTitle: string | null
+  detail: string
+}
+
+export interface HealthSection {
+  key: string
+  title: string
+  summary: string
+  findings: HealthFinding[]
+}
+
+export interface HealthReport {
+  generatedAt: string
+  file: string
+  markdown: string
+  notes: number
+  blocks: number
+  sections: HealthSection[]
 }

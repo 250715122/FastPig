@@ -627,7 +627,9 @@
 
 @media (max-width: 900px) {
   .app {
-    grid-template-rows: 52px minmax(0, 1fr) auto 30px;
+    grid-template-rows:
+      calc(52px + env(safe-area-inset-top, 0px)) minmax(0, 1fr) auto
+      calc(30px + env(safe-area-inset-bottom, 0px));
   }
 
   .workspace,
@@ -641,7 +643,7 @@
     position: fixed;
     left: 0;
     right: 0;
-    bottom: 30px;
+    bottom: calc(30px + env(safe-area-inset-bottom, 0px));
     top: auto;
     height: 54px;
     flex-direction: row;
@@ -672,8 +674,8 @@
   .list-pane,
   .side-pane {
     position: fixed;
-    top: 52px;
-    bottom: 84px;
+    top: calc(52px + env(safe-area-inset-top, 0px));
+    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
     width: min(88vw, 340px);
     z-index: var(--z-drawer);
     background: var(--surface);
@@ -739,6 +741,15 @@
   .status-hide-sm {
     display: none;
   }
+
+  /* 刘海屏/全面屏：内容让开顶部状态栏与底部手势区（放在简写规则之后才不会被覆盖） */
+  .topbar {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .statusbar {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
 }
 
 @media (max-width: 560px) {
@@ -748,7 +759,7 @@
 
   .topbar {
     gap: 8px;
-    padding: 0 8px;
+    padding: env(safe-area-inset-top, 0px) 8px 0;
   }
 
   .main-head {
@@ -762,10 +773,22 @@
   }
 }
 
+/* ≤380：极窄屏兜底，状态栏与编辑区脚部让位给主操作（390 起都放得下） */
+@media (max-width: 380px) {
+  .statusbar > .status-pill:last-child {
+    display: none;
+  }
+
+  .editor-foot > span:nth-child(n + 3):nth-child(-n + 8) {
+    display: none;
+  }
+}
+
 /* 移动端遮罩 */
 .scrim-mobile {
   position: fixed;
-  inset: 52px 0 84px;
+  inset: calc(52px + env(safe-area-inset-top, 0px)) 0
+    calc(84px + env(safe-area-inset-bottom, 0px));
   background: var(--scrim);
   z-index: calc(var(--z-drawer) - 1);
   animation: fadeIn 200ms var(--ease) both;

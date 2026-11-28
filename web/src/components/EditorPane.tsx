@@ -215,8 +215,14 @@ export default function EditorPane() {
       lineHeight: Number(map.get('editor.line.height') ?? 1.6),
       tabSize: Number(map.get('editor.tab.size') ?? 4),
       fontName: map.get('editor.font.name') ?? 'JetBrains Mono',
+      blockIdDisplay: map.get('editor.blockid.display') ?? 'gray',
     }
   }, [config])
+
+  // 块 ID 显示模式来自设置（gray/off/hidden），工具栏按钮只在本次会话内临时切换
+  useEffect(() => {
+    setShowKu(cfgValue.blockIdDisplay !== 'hidden')
+  }, [cfgValue.blockIdDisplay])
 
   const locked = detail?.meta.encrypted ? !unlockedKeys.includes(detail.meta.key) : false
 

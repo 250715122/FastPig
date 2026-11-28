@@ -69,6 +69,12 @@ export function localBlockDetail(b: BlockSummary, all: BlockSummary[], detail: N
     // 本地切分拿不到服务端的归属与授权判断；私密笔记 AI 本来就看不见，按只读显示
     author: '',
     aiWritable: false,
+    // 私密笔记没有块级治理属性可读：整篇不建索引，标记也无处可写
+    sensitivity: 'none',
+    type: '',
+    scope: '',
+    supersededBy: '',
+    sources: [],
     file: `notes/${b.noteKey}/note.md`,
     fileStartLine: b.startLine + 2,
     fileEndLine: b.endLine + 2,

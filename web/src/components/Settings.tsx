@@ -10,6 +10,13 @@ const SELECTS: Record<string, string[]> = {
   'ui.theme': ['light', 'dark'],
   'cloud.provider': ['nutstore'],
   'editor.font.name': ['JetBrains Mono', 'Cascadia Code', 'Consolas', 'Microsoft YaHei', 'monospace'],
+  'editor.blockid.display': ['gray', 'off', 'hidden'],
+}
+
+const OPTION_LABELS: Record<string, string> = {
+  'editor.blockid.display:gray': '浅灰',
+  'editor.blockid.display:off': '普通正文',
+  'editor.blockid.display:hidden': '隐藏',
 }
 
 const ICONS: Record<string, string> = {
@@ -77,7 +84,7 @@ function ConfigRow({
           <select className="select" value={value} aria-label={item.label} onChange={(e) => onChange(e.target.value)}>
             {options.map((o) => (
               <option key={o} value={o}>
-                {o}
+                {OPTION_LABELS[`${item.key}:${o}`] ?? o}
               </option>
             ))}
             {value && !options.includes(value) ? <option value={value}>{value}</option> : null}
@@ -137,8 +144,11 @@ function SecuritySection() {
   const setSettings = useStore((s) => s.setSettings)
   const [master, setMaster] = useState('')
   const [master2, setMaster2] = useState('')
+  const [login0, setLogin0] = useState('')
   const [login, setLogin] = useState('')
   const [login2, setLogin2] = useState('')
+  // 门槛由服务端定，界面只做提示；真正的拦截在 WebAuth.checkPolicy。
+  const loginMin = Number(config?.items.find((i) => i.key === 'web.password.min.length')?.value ?? 12)
   const [busy, setBusy] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const set = config?.masterPasswordSet ?? false
@@ -260,19 +270,31 @@ function SecuritySection() {
           <Icon name="key" size={15} style={{ color: 'var(--amber)' }} /> 登录口令
         </h3>
         <p className="settings-section-sub" style={{ marginBottom: 10 }}>
-          重置后当前会话立即失效，需要用新口令重新登录。忘记口令时可在服务端用
+          修改需要先验当前口令，改完当前会话立即失效，要用新口令重新登录。
+          忘记口令时可在服务端用
           <span className="mono"> --web-password=新口令 </span>
-          启动参数重置。
+          启动参数重置（同样受位数与弱口令门槛约束，见 web.password.min.length）。
         </p>
         <div className="form-grid two">
+          <div className="field full">
+            <label className="field-label" htmlFor="st-l0">当前登录口令</label>
+            <input
+              id="st-l0"
+              className="input mono"
+              type="password"
+              value={login0}
+              autoComplete="current-password"
+              onChange={(e) => setLogin0(e.target.value)}
+            />
+          </div>
           <div className="field">
-            <label className="field-label" htmlFor="st-l1">新登录口令（至少 8 位）</label>
+            <label className="field-label" htmlFor="st-l1">新登录口令（至少 {loginMin} 位）</label>
             <input
               id="st-l1"
               className="input mono"
               type="password"
               value={login}
-              autoComplete="off"
+              autoComplete="new-password"
               onChange={(e) => setLogin(e.target.value)}
             />
           </div>
@@ -283,26 +305,25 @@ function SecuritySection() {
               className="input mono"
               type="password"
               value={login2}
-              autoComplete="off"
+              autoComplete="new-password"
               onChange={(e) => setLogin2(e.target.value)}
             />
           </div>
           <div className="full row">
             <button
               className="btn danger"
-              disabled={busy === 'login'}
+              disabled={busy === 'login' || !login0}
               onClick={() =>
                 void run('login', async () => {
-                  if (login.length < 8) throw new Error('登录口令至少 8 位')
                   if (login !== login2) throw new Error('两次输入不一致')
-                  await api.resetPassword(login)
+                  await api.changePassword(login0, login)
                   setSettings(false)
                   await logout()
                 })
               }
             >
               <Icon name={busy === 'login' ? 'refresh' : 'refresh'} size={14} className={busy === 'login' ? 'spin' : ''} />
-              重置并重新登录
+              修改并重新登录
             </button>
             <button className="btn ghost" onClick={() => void logout()}>
               <Icon name="logout" size={14} /> 退出登录

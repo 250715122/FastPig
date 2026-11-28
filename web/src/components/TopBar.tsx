@@ -24,6 +24,8 @@ export default function TopBar() {
   const suggestions = useStore((s) => s.suggestions)
   const loadSuggestions = useStore((s) => s.loadSuggestions)
   const openNote = useStore((s) => s.openNote)
+  const setSideTab = useStore((s) => s.setSideTab)
+  const toast = useStore((s) => s.toast)
   const runSearch = useStore((s) => s.runSearch)
   const setQuery = useStore((s) => s.setQuery)
   const setNewNoteOpen = useStore((s) => s.setNewNoteOpen)
@@ -73,6 +75,12 @@ export default function TopBar() {
     setOpen(false)
     setText('')
     void loadSuggestions('')
+    // all 聚合已退役为派生视图：命令入口改开知识库目录
+    if (key === 'all') {
+      setSideTab('tree')
+      toast({ kind: 'info', text: 'all 聚合已退役', detail: '已切换到知识库目录' })
+      return
+    }
     void openNote(key)
   }
 

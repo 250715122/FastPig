@@ -28,6 +28,8 @@ export default function Login() {
   const [show, setShow] = useState(false)
 
   const setupMode = auth?.setupRequired ?? false
+  // 位数门槛由服务端定（web.password.min.length），这里只是提前给一句人话；弱口令字典只在服务端判。
+  const minLen = auth?.passwordMinLength ?? 12
 
   useEffect(() => {
     if (!auth) void boot()
@@ -37,8 +39,8 @@ export default function Login() {
     e.preventDefault()
     setError(null)
     if (setupMode) {
-      if (password.length < 6) {
-        setError('登录口令至少 6 位')
+      if (password.length < minLen) {
+        setError(`登录口令至少 ${minLen} 位`)
         return
       }
       if (password !== confirm) {
@@ -99,7 +101,7 @@ export default function Login() {
                 value={password}
                 autoFocus
                 autoComplete={setupMode ? 'new-password' : 'current-password'}
-                placeholder={setupMode ? '至少 6 位' : '••••••••'}
+                placeholder={setupMode ? `至少 ${minLen} 位` : '••••••••'}
                 onChange={(e) => setPassword(e.target.value)}
                 style={{ paddingRight: 34 }}
               />

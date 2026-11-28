@@ -70,7 +70,16 @@ export default function AiPanel() {
   const close = () => setAiOpen(false)
   const baseDir = system?.baseDir ?? '<数据目录>'
   const port = config?.web.port ?? 8787
-  const token = config?.items.find((i) => i.key === 'mcp.token')?.value ?? ''
+  // /api/config 里 mcp.token 只剩掩码：真值单独取，取回直接进剪贴板，不落界面、不进日志。
+  const tokenSet = !!config?.items.find((i) => i.key === 'mcp.token')?.value
+  const copyToken = async () => {
+    try {
+      const out = await api.revealSecret('mcp.token')
+      await copy(out.value, ' agent 令牌')
+    } catch (e) {
+      toast({ kind: 'error', text: '取回令牌失败', detail: String(e) })
+    }
+  }
   const stdioCmd = `java -cp <FastPig.jar 路径> com.gt.mcp.McpMain --base="${baseDir}" --client=cursor`
   const httpUrl = `http://localhost:${port}/mcp`
 
@@ -247,11 +256,11 @@ export default function AiPanel() {
                 </button>
                 <button
                   className="btn ghost block"
-                  disabled={!token}
-                  onClick={() => void copy(token, ' agent 令牌')}
+                  disabled={!tokenSet}
+                  onClick={() => void copyToken()}
                   style={{ marginTop: 6 }}
                 >
-                  <Icon name="key" size={14} /> {token ? '复制令牌' : '启用后生成令牌'}
+                  <Icon name="key" size={14} /> {tokenSet ? '复制令牌' : '启用后生成令牌'}
                 </button>
               </div>
             </div>

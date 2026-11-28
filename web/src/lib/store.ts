@@ -12,12 +12,12 @@ import {
   newDek,
   newMasterSalt,
   unwrapDek,
-  verifierMatches,
   wrapDek,
   WrongPasswordError,
 } from './crypto'
 import type {
   AuthStatus,
+  BlockAttrsPatch,
   BlockDetail,
   BlockSummary,
   ConfigResponse,
@@ -34,7 +34,7 @@ import type {
 } from './types'
 
 export type Theme = 'ink' | 'paper'
-export type SideTab = 'toc' | 'tree' | 'search'
+export type SideTab = 'toc' | 'tree' | 'health' | 'search'
 export type ViewMode = 'split' | 'editor' | 'preview'
 export type SortKey = 'updated' | 'created' | 'key' | 'blocks' | 'domain'
 
@@ -245,6 +245,8 @@ interface State {
   openBlock: (blockId: string) => Promise<void>
   toggleBlockSecret: (blockId: string) => Promise<void>
   setBlockStatus: (blockId: string, status: string) => Promise<void>
+  saveBlockAttrs: (blockId: string, patch: BlockAttrsPatch) => Promise<void>
+  rollbackBlock: (blockId: string, historyId: number) => Promise<void>
   requestJump: (line: number, ch?: number, selectTo?: number) => void
 
   unlock: (key: string, password: string, useMaster: boolean) => Promise<void>
@@ -419,7 +421,7 @@ export const useStore = create<State>((set, get) => ({
         system: null,
         tree: null,
         searchResult: null,
-        auth: { authenticated: false, setupRequired: false, loopback: true, masterPasswordSet: false },
+        auth: { authenticated: false, setupRequired: false, loopback: true, masterPasswordSet: false, passwordMinLength: 12 },
       })
       void api.authStatus().then((a) => set({ auth: a }))
     }
@@ -809,6 +811,37 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  async saveBlockAttrs(blockId, patch) {
+    const cur = get().blockDetail
+    if (!cur || cur.blockId !== blockId) return
+    // 属性写在同一个文件里，编辑器里有未保存正文时先落正文，免得整篇保存把属性盖回去
+    if (guardUnsavedBody(get, cur.noteKey)) return
+    try {
+      const next = await api.setBlockAttrs(blockId, patch)
+      set({ blockDetail: next })
+      if (get().currentKey === next.noteKey) void get().openNote(next.noteKey)
+      get().toast({ kind: 'success', text: '块属性已保存', detail: '写在块 ID 行上，跟着笔记一起同步' })
+    } catch (e) {
+      get().toast({ kind: 'error', text: '保存块属性失败', detail: errText(e) })
+    }
+  },
+
+  async rollbackBlock(blockId, historyId) {
+    const cur = get().blockDetail
+    if (!cur || cur.blockId !== blockId) return
+    if (guardUnsavedBody(get, cur.noteKey)) return
+    try {
+      const out = await api.rollbackBlock(blockId, historyId)
+      if (out.changed) {
+        set({ blockDetail: await api.block(blockId) })
+        if (get().currentKey === out.noteKey) void get().openNote(out.noteKey)
+      }
+      get().toast({ kind: out.changed ? 'success' : 'info', text: out.message })
+    } catch (e) {
+      get().toast({ kind: 'error', text: '回滚失败', detail: errText(e) })
+    }
+  },
+
   requestJump(line, ch = 0, selectTo) {
     set({ jump: { line, ch, selectTo, nonce: jumpSeq++ } })
   },
@@ -986,12 +1019,14 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async verifyMaster(password) {
-    const cfg = get().config ?? (await api.config())
-    if (!cfg.masterPasswordSet || !cfg.masterSalt) return false
-    const actual = await deriveVerifier(password, cfg.masterSalt)
-    const ok = verifierMatches(cfg.masterVerifier, actual)
-    if (ok) masterPassword = password
-    return ok
+    // 盐值与判据都要单独问服务端：/api/config 不再带出主密码校验值，
+    // 否则任何一个还活着的登录会话拉一次设置页就拿到了一份可离线爆破的判据。
+    const params = await api.masterParams()
+    if (!params.set || !params.salt) return false
+    const actual = await deriveVerifier(password, params.salt)
+    const out = await api.masterVerify(actual)
+    if (out.ok) masterPassword = password
+    return out.ok
   },
 
   // ==================== 检索 ====================
@@ -1426,7 +1461,7 @@ export function wireEvents() {
       authed: false,
       booting: false,
       unlockedKeys: [],
-      auth: { authenticated: false, setupRequired: false, loopback: true, masterPasswordSet: false },
+      auth: { authenticated: false, setupRequired: false, loopback: true, masterPasswordSet: false, passwordMinLength: 12 },
     })
     s.toast({ kind: 'warn', text: '登录已失效', detail: '请重新输入登录口令。' })
   })

@@ -331,7 +331,15 @@ export default function CommandPalette() {
         title: x.key,
         sub: `${x.desc} · 匹配 ${x.match} · ${x.blockCount} 块`,
         kw: x.key,
-        run: act(() => void s.openNote(x.key)),
+        // all 聚合已退役为派生视图：命令入口改开知识库目录
+        run: act(() => {
+          if (x.key === 'all') {
+            s.setSideTab('tree')
+            s.toast({ kind: 'info', text: 'all 聚合已退役', detail: '已切换到知识库目录' })
+            return
+          }
+          void s.openNote(x.key)
+        }),
       })),
     ]
 

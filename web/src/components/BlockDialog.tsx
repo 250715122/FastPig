@@ -4,6 +4,9 @@ import { Icon } from './Icons'
 import { api } from '../lib/api'
 import { renderMarkdown, renderMermaidIn } from '../lib/markdown'
 import { BLOCK_STATUS, BLOCK_STATUS_ORDER, byteLength } from '../lib/format'
+import type { BlockHistoryEntry } from '../lib/types'
+
+const NOTE_TYPES = ['知识', '速查', '约定', '日志', '随笔']
 
 export default function BlockDialog() {
   const block = useStore((s) => s.blockDetail)
@@ -15,6 +18,8 @@ export default function BlockDialog() {
   const openNote = useStore((s) => s.openNote)
   const toggleBlockSecret = useStore((s) => s.toggleBlockSecret)
   const setBlockStatus = useStore((s) => s.setBlockStatus)
+  const saveBlockAttrs = useStore((s) => s.saveBlockAttrs)
+  const rollbackBlock = useStore((s) => s.rollbackBlock)
   const setViewMode = useStore((s) => s.setViewMode)
   const toast = useStore((s) => s.toast)
 
@@ -22,6 +27,13 @@ export default function BlockDialog() {
   const [copied, setCopied] = useState<string | null>(null)
   const [blockGranted, setBlockGranted] = useState(false)
   const [aiBusy, setAiBusy] = useState(false)
+  const [attrType, setAttrType] = useState('')
+  const [attrScope, setAttrScope] = useState('')
+  const [attrBy, setAttrBy] = useState('')
+  const [attrSrc, setAttrSrc] = useState('')
+  const [history, setHistory] = useState<BlockHistoryEntry[]>([])
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyBusy, setHistoryBusy] = useState(0)
   const renderRef = useRef<HTMLDivElement>(null)
 
   const html = useMemo(
@@ -37,6 +49,33 @@ export default function BlockDialog() {
     setMode('render')
     setCopied(null)
   }, [block?.blockId])
+
+  // 属性框回填当前落盘值；保存后 blockDetail 换新，这里跟着回到服务端结果
+  useEffect(() => {
+    setAttrType(block?.type ?? '')
+    setAttrScope(block?.scope ?? '')
+    setAttrBy(block?.supersededBy ?? '')
+    setAttrSrc((block?.sources ?? []).join(', '))
+    setHistory([])
+    setHistoryOpen(false)
+  }, [block])
+
+  useEffect(() => {
+    const id = block?.blockId
+    if (!id || !historyOpen) return
+    let alive = true
+    api
+      .blockHistory(id)
+      .then((rows) => {
+        if (alive) setHistory(rows)
+      })
+      .catch((e) => {
+        if (alive) toast({ kind: 'error', text: '读块历史失败', detail: String(e) })
+      })
+    return () => {
+      alive = false
+    }
+  }, [block?.blockId, historyOpen, toast])
 
   // 授权落在知识块上，二次切分段要归回父块才比得上；总开关全开时清单里并没有这一条。
   useEffect(() => {
@@ -256,6 +295,143 @@ export default function BlockDialog() {
                 <span className="faint" style={{ fontSize: 11.5 }}>
                   {status.detail}
                 </span>
+              </div>
+            )}
+
+            {note?.encrypted ? null : (
+              <div style={{ marginTop: 10 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <span className="faint" style={{ fontSize: 12 }}>
+                    块属性
+                  </span>
+                  <span className="faint" style={{ fontSize: 11.5 }}>
+                    type 留空继承笔记；by 与 src 只填块 ID，叙述性来源写进正文
+                  </span>
+                </div>
+                <div className="row" style={{ gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="select"
+                    value={attrType}
+                    onChange={(e) => setAttrType(e.target.value)}
+                    aria-label="块类型"
+                  >
+                    <option value="">继承笔记（{note?.noteType ?? '知识'}）</option>
+                    {NOTE_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="input"
+                    style={{ flex: '1 1 150px' }}
+                    placeholder="适用范围 scope"
+                    value={attrScope}
+                    onChange={(e) => setAttrScope(e.target.value)}
+                    aria-label="适用范围"
+                  />
+                  <input
+                    className="input mono"
+                    style={{ flex: '1 1 140px' }}
+                    placeholder="取代者块 ID（by）"
+                    value={attrBy}
+                    onChange={(e) => setAttrBy(e.target.value)}
+                    aria-label="取代者块 ID"
+                  />
+                  <input
+                    className="input mono"
+                    style={{ flex: '1 1 170px' }}
+                    placeholder="来源块 ID，逗号分隔（src）"
+                    value={attrSrc}
+                    onChange={(e) => setAttrSrc(e.target.value)}
+                    aria-label="来源块 ID"
+                  />
+                  <button
+                    className="btn ghost sm"
+                    title="只改块 ID 行上的属性，不动正文"
+                    onClick={() =>
+                      void saveBlockAttrs(block.blockId, {
+                        type: attrType,
+                        scope: attrScope.trim(),
+                        supersededBy: attrBy.trim(),
+                        sources: attrSrc
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                  >
+                    <Icon name="check" size={13} /> 保存属性
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {note?.encrypted ? null : (
+              <div style={{ marginTop: 10 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <span className="faint" style={{ fontSize: 12 }}>
+                    历史版本
+                  </span>
+                  <button className="btn ghost sm" onClick={() => setHistoryOpen((v) => !v)}>
+                    <Icon name="history" size={13} /> {historyOpen ? '收起' : '查看块历史'}
+                  </button>
+                  {historyOpen ? (
+                    <span className="faint" style={{ fontSize: 11.5 }}>
+                      {history.length} 版 · 回滚只恢复标题与正文，ID 行与治理状态不动
+                    </span>
+                  ) : null}
+                </div>
+                {historyOpen ? (
+                  history.length === 0 ? (
+                    <div className="faint" style={{ fontSize: 12, marginTop: 6 }}>
+                      还没有历史版本：这个块下次内容变化时才会留档（保留代数见 kb.block.history.max）。
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {history.map((h) => (
+                        <div key={h.id} className="row" style={{ gap: 8 }}>
+                          <span className="badge mono">v{h.noteVersion}</span>
+                          <span className="faint" style={{ fontSize: 11.5, flex: '0 0 auto' }}>
+                            {new Date(h.savedAt).toLocaleString()}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 12,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {h.title || '(无标题)'}
+                          </span>
+                          <span className="spacer" />
+                          <button
+                            className="btn ghost sm"
+                            disabled={historyBusy === h.id}
+                            onClick={async () => {
+                              if (
+                                !window.confirm(
+                                  `把 ${block.blockId} 回滚到 v${h.noteVersion} 的正文？当前内容会先留一份历史，回滚错了还能再回滚回去。`,
+                                )
+                              ) {
+                                return
+                              }
+                              setHistoryBusy(h.id)
+                              try {
+                                await rollbackBlock(block.blockId, h.id)
+                              } finally {
+                                setHistoryBusy(0)
+                              }
+                            }}
+                          >
+                            回滚到这一版
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : null}
               </div>
             )}
 

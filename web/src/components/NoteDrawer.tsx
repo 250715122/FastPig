@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { api } from '../lib/api'
+import type { SensitiveFinding } from '../lib/types'
 import { absDate, bytes } from '../lib/format'
 import { useBlocks } from '../lib/blocks'
 
@@ -86,12 +87,47 @@ export default function NoteDrawer() {
   const [topicDraft, setTopicDraft] = useState('')
   const [guessing, setGuessing] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
+  const [scanBusy, setScanBusy] = useState(false)
+  const [aiConfirm, setAiConfirm] = useState<SensitiveFinding[] | null>(null)
 
   useEffect(() => {
     setDesc(meta?.desc ?? '')
     setConfirmDel(false)
     setCustomTopic(false)
+    setAiConfirm(null)
   }, [meta?.key, meta?.desc])
+
+  // 开放给 AI 前先扫一遍：high 块会被列出并要求确认；扫不动就不放行，避免静默开口子。
+  const changeVisibility = async (next: string) => {
+    if (!meta) return
+    if (next !== 'ai' || (meta.visibility ?? 'normal') === 'ai') {
+      void updateMeta({ visibility: next })
+      return
+    }
+    if (meta.encrypted) {
+      // 服务端只存密文，扫不出明文里的凭据；加密笔记本来也读不成 AI 语料。
+      void updateMeta({ visibility: next })
+      return
+    }
+    setScanBusy(true)
+    try {
+      const findings = await api.sensitiveScan(meta.key)
+      const high = findings.filter((f) => f.effective === 'high')
+      if (high.length > 0) {
+        setAiConfirm(high)
+        return
+      }
+      void updateMeta({ visibility: next })
+    } catch (e) {
+      toast({
+        kind: 'warn',
+        text: '敏感扫描失败，未开放给 AI',
+        detail: e instanceof Error ? e.message : String(e),
+      })
+    } finally {
+      setScanBusy(false)
+    }
+  }
 
   const domains = taxonomy?.domains ?? []
   const topics = useMemo(() => {
@@ -300,8 +336,8 @@ export default function NoteDrawer() {
                   id="nd-vis"
                   className="select"
                   value={meta.visibility ?? 'normal'}
-                  disabled={locked}
-                  onChange={(e) => void updateMeta({ visibility: e.target.value })}
+                  disabled={locked || scanBusy}
+                  onChange={(e) => void changeVisibility(e.target.value)}
                 >
                   {(taxonomy?.visibilities ?? ['normal', 'private']).map((t) => (
                     <option key={t} value={t}>
@@ -499,6 +535,63 @@ export default function NoteDrawer() {
           </section>
         </div>
       </aside>
+
+      {aiConfirm ? (
+        <div className="overlay" onClick={() => setAiConfirm(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="确认开放给 AI">
+            <div className="modal-head">
+              <h2>
+                <Icon name="shield" size={17} style={{ color: 'var(--amber)' }} />
+                开放给 AI 前请确认
+              </h2>
+              <span className="spacer" />
+              <button className="icon-btn" onClick={() => setAiConfirm(null)} aria-label="关闭">
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="callout warn">
+                <Icon name="alert" size={15} />
+                <div>
+                  <b>这篇笔记有 {aiConfirm.length} 个 high 级敏感块。</b>
+                  <div>
+                    开放后它们仍不会出现在 AI 检索结果和 AI 拿到的正文里（high 在出口被整块排除），
+                    但笔记其余内容会对 agent 可见。如果这些块里的凭据已经在用，建议先轮换再开放。
+                  </div>
+                </div>
+              </div>
+              <div className="col" style={{ gap: 6 }}>
+                {aiConfirm.map((f) => (
+                  <div key={f.blockId} className="row" style={{ gap: 8, alignItems: 'baseline' }}>
+                    <span className="badge amber">high</span>
+                    <span className="ellip" style={{ flex: 1, minWidth: 0 }}>
+                      {f.title || '（无标题块）'}
+                    </span>
+                    <span className="faint mono" style={{ fontSize: 11, flex: 'none' }}>
+                      第 {f.startLine}–{f.endLine} 行 · {f.blockId}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="modal-foot">
+              <span className="spacer" />
+              <button className="btn ghost" onClick={() => setAiConfirm(null)}>
+                保持 {meta.visibility ?? 'normal'}
+              </button>
+              <button
+                className="btn acid"
+                onClick={() => {
+                  setAiConfirm(null)
+                  void updateMeta({ visibility: 'ai' })
+                }}
+              >
+                仍然开放给 AI
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </>
   )
 }

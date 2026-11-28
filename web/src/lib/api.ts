@@ -5,17 +5,22 @@ import type {
   AiOverview,
   AssetOutcome,
   AuthStatus,
+  BlockAttrsPatch,
   BlockDetail,
+  BlockHistoryEntry,
+  BlockRollbackOutcome,
   BlockSummary,
   ConfigResponse,
   DeleteOutcome,
   GuessResult,
+  HealthReport,
   NoteDetail,
   NoteMeta,
   ProposalView,
   SaveOutcome,
   SaveRequest,
   SearchResponse,
+  SensitiveFinding,
   Suggestion,
   SyncOutcome,
   SyncStatus,
@@ -93,10 +98,17 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  resetPassword: (password: string) =>
+  changePassword: (currentPassword: string, newPassword: string) =>
     request<{ ok: boolean; message: string }>('/api/auth/password', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  masterParams: () => request<{ set: boolean; salt: string }>('/api/master/params'),
+  masterVerify: (verifier: string) =>
+    request<{ ok: boolean }>('/api/master/verify', {
+      method: 'POST',
+      body: JSON.stringify({ verifier }),
     }),
 
   notes: (deleted = false) => request<NoteMeta[]>(`/api/notes?deleted=${deleted}`),
@@ -133,21 +145,44 @@ export const api = {
   assetUrl: (key: string, name: string) => `/api/notes/${enc(key)}/assets/${enc(name)}`,
 
   block: (blockId: string) => request<BlockDetail>(`/api/blocks/${enc(blockId)}`),
+  sensitiveScan: (key: string) =>
+    request<SensitiveFinding[]>(`/api/notes/${enc(key)}/sensitive-scan`),
   setBlockSensitivity: (blockId: string, secret: boolean) =>
     request<BlockDetail>(`/api/blocks/${enc(blockId)}/sensitivity?secret=${secret}`, { method: 'POST' }),
   setBlockStatus: (blockId: string, status: string) =>
     request<BlockDetail>(`/api/blocks/${enc(blockId)}/status?status=${enc(status)}`, { method: 'POST' }),
+  setBlockAttrs: (blockId: string, patch: BlockAttrsPatch) =>
+    request<BlockDetail>(`/api/blocks/${enc(blockId)}/attrs`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  blockHistory: (blockId: string) =>
+    request<BlockHistoryEntry[]>(`/api/blocks/${enc(blockId)}/history`),
+  rollbackBlock: (blockId: string, historyId: number) =>
+    request<BlockRollbackOutcome>(`/api/blocks/${enc(blockId)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ historyId }),
+    }),
   tree: () => request<TreeSnapshot>('/api/tree'),
   taxonomy: () => request<Taxonomy>('/api/taxonomy'),
+  health: () => request<HealthReport>('/api/kb/health'),
+  regenerateHealth: () => request<HealthReport>('/api/kb/health', { method: 'POST' }),
 
   search: (q: string, tier: 'human' | 'ai', filter: Record<string, string> = {}) => {
     const params = new URLSearchParams({ q, tier, ...filter })
     return request<SearchResponse>(`/api/search?${params.toString()}`)
   },
+  recordPick: (pick: { blockId: string | null; noteKey: string; query: string; tier: string }) =>
+    request<{ ok: boolean; message: string }>('/api/search/pick', {
+      method: 'POST',
+      body: JSON.stringify(pick),
+    }),
   suggest: (prefix: string) => request<Suggestion[]>(`/api/suggest?prefix=${enc(prefix)}`),
   suggestBlocks: (q: string) => request<BlockSummary[]>(`/api/suggest-blocks?q=${enc(q)}`),
 
   config: () => request<ConfigResponse>('/api/config'),
+  revealSecret: (key: string) =>
+    request<{ key: string; value: string }>(`/api/config/secret?key=${enc(key)}`),
   updateConfig: (changes: Record<string, string>, master?: { salt: string; verifier: string }) =>
     request<{ ok: boolean; needsReindex: string[] }>('/api/config', {
       method: 'PUT',

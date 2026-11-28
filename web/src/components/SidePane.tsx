@@ -5,7 +5,7 @@ import { api } from '../lib/api'
 import { extractToc } from '../lib/markdown'
 import { useBlocks, parseLocalBlocks } from '../lib/blocks'
 import { CHANNEL_CLASS, CHANNEL_LABEL, escapeHtml, highlightRanges, relTime, splitHeader } from '../lib/format'
-import type { BlockSummary, SearchHit } from '../lib/types'
+import type { BlockSummary, HealthFinding, HealthReport, SearchHit } from '../lib/types'
 
 function markText(text: string, query: string): string {
   const ranges = highlightRanges(text, query)
@@ -111,6 +111,7 @@ function TocPanel() {
         <div className="search-input">
           <Icon name="filter" size={13} />
           <input
+            className="input"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder={mode === 'headings' ? '筛选标题…' : '筛选标题或块 ID…'}
@@ -308,6 +309,7 @@ function TreePanel() {
           <div className="search-input" style={{ flex: 1 }}>
             <Icon name="search" size={13} />
             <input
+              className="input"
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="筛选分类 / 命令 / 标题…"
@@ -466,27 +468,78 @@ function HitRow({ hit, query }: { hit: SearchHit; query: string }) {
   const activeHit = useStore((s) => s.activeHit)
   const openNote = useStore((s) => s.openNote)
   const openBlock = useStore((s) => s.openBlock)
+  const tier = useStore((s) => s.tier)
+  const toast = useStore((s) => s.toast)
   const [expanded, setExpanded] = useState(false)
   const on = activeHit === hit.docId
+  const mounted = hit.source !== 'local'
   const title = hit.sectionTitle || hit.h1Title || hit.noteDesc || hit.noteKey
+  const recordPick = () => {
+    if (mounted) return
+    void api
+      .recordPick({ blockId: hit.blockId, noteKey: hit.noteKey, query, tier })
+      .catch(() => undefined)
+  }
+  const mountedHint = () =>
+    toast({
+      kind: 'info',
+      text: `外部只读知识源 · ${hit.source}`,
+      detail: hit.blockId ? `${hit.noteKey} · ${hit.blockId}，需在来源项目的 FastPig 里打开` : hit.noteKey,
+    })
+  const open = () => {
+    if (mounted) {
+      mountedHint()
+      return
+    }
+    void openNote(hit.noteKey, hit.startLine)
+  }
 
   return (
     <div
       className={`hit${on ? ' on' : ''}${hit.status === 'deprecated' ? ' deprecated' : ''}`}
       onClick={() => {
         useStore.setState({ activeHit: hit.docId })
-        void openNote(hit.noteKey, hit.startLine)
+        recordPick()
+        open()
       }}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') void openNote(hit.noteKey, hit.startLine)
+        if (e.key === 'Enter') {
+          recordPick()
+          open()
+        }
       }}
     >
       <div className="hit-top">
         <span className="hit-key">{hit.noteKey}</span>
         <span className="hit-title">{title}</span>
-        {hit.status === 'deprecated' ? <span className="badge amber">已废弃</span> : null}
+        {mounted ? (
+          <span className="badge violet" title="来自 kb.sources 挂载的只读知识源，本机只读">
+            外部 · {hit.source}
+          </span>
+        ) : null}
+        {hit.status === 'deprecated' ? (
+          hit.supersededBy ? (
+            <button
+              className="badge amber"
+              title={`已废弃，请参考 ${hit.supersededBy}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                void openBlock(hit.supersededBy!)
+              }}
+            >
+              已废弃 → {hit.supersededBy}
+            </button>
+          ) : (
+            <span className="badge amber">已废弃</span>
+          )
+        ) : null}
+        {hit.scope ? (
+          <span className="badge" title="适用范围">
+            {hit.scope}
+          </span>
+        ) : null}
       </div>
       {hit.path ? <div className="hit-path">{hit.path}</div> : null}
       <div
@@ -516,9 +569,14 @@ function HitRow({ hit, query }: { hit: SearchHit; query: string }) {
         {hit.blockId ? (
           <button
             className="hit-expand"
-            title={hit.blockId}
+            title={mounted ? `${hit.blockId}（外部只读块）` : hit.blockId}
             onClick={(e) => {
               e.stopPropagation()
+              if (mounted) {
+                mountedHint()
+                return
+              }
+              recordPick()
               void openBlock(hit.blockId!)
             }}
           >
@@ -600,6 +658,7 @@ function SearchPanel() {
         <div className="search-input">
           <Icon name="search" size={14} />
           <input
+            className="input"
             id="fp-search-input"
             value={local}
             onChange={(e) => onType(e.target.value)}
@@ -836,6 +895,167 @@ function SearchPanel() {
   )
 }
 
+/* ==================== 体检 ==================== */
+
+function HealthPanel() {
+  const [report, setReport] = useState<HealthReport | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(true)
+  const [open, setOpen] = useState<Set<string>>(new Set())
+  const openNote = useStore((s) => s.openNote)
+  const openBlock = useStore((s) => s.openBlock)
+  const toast = useStore((s) => s.toast)
+
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const r = await api.health()
+        if (!alive) return
+        setReport(r)
+        setOpen(new Set(r.sections.filter((s) => s.findings.length > 0).map((s) => s.key)))
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (alive) setBusy(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const regenerate = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const r = await api.regenerateHealth()
+      setReport(r)
+      setOpen(new Set(r.sections.filter((s) => s.findings.length > 0).map((s) => s.key)))
+      toast({ kind: 'success', text: '体检完成' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggle = (key: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+
+  const jump = (f: HealthFinding) => {
+    if (!f.noteKey) return
+    void openNote(f.noteKey, f.startLine > 0 ? f.startLine : undefined)
+  }
+
+  return (
+    <>
+      <div className="pane-head" style={{ gap: 6 }}>
+        <div className="health-meta">
+          {report ? (
+            <>
+              <b>{report.generatedAt}</b>
+              <span>
+                {report.notes} 篇 / {report.blocks} 块
+              </span>
+            </>
+          ) : (
+            <span>{busy ? '正在体检…' : '尚未生成'}</span>
+          )}
+        </div>
+        <button
+          className="icon-btn"
+          title="重新体检"
+          aria-label="重新体检"
+          disabled={busy}
+          onClick={() => void regenerate()}
+        >
+          <Icon name="refresh" size={14} className={busy ? 'spin' : ''} />
+        </button>
+      </div>
+      <div className="pane-body">
+        {error ? (
+          <div style={{ padding: 10 }}>
+            <div className="callout danger">
+              <Icon name="alert" size={14} />
+              <div>
+                <b>体检失败</b>
+                <div>{error}</div>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        {!report && busy ? (
+          <div style={{ padding: 12 }}>
+            {[0, 1, 2, 3, 4, 5].map((i) => (
+              <div key={i} className="skeleton" style={{ height: 24, margin: '8px 0', width: `${90 - i * 8}%` }} />
+            ))}
+          </div>
+        ) : null}
+        {report ? (
+          <div className="health-list">
+            {report.sections.map((s) => {
+              const expanded = open.has(s.key)
+              return (
+                <section className="health-section" key={s.key}>
+                  <button className="health-head" onClick={() => toggle(s.key)} aria-expanded={expanded}>
+                    <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={11} />
+                    <span className="health-title">{s.title}</span>
+                    <span className={`health-count${s.findings.length > 0 ? ' has' : ''}`}>
+                      {s.findings.length}
+                    </span>
+                  </button>
+                  <div className="health-summary">{s.summary}</div>
+                  {expanded ? (
+                    s.findings.length === 0 ? (
+                      <div className="preview-empty" style={{ padding: '12px 10px' }}>
+                        无。
+                      </div>
+                    ) : (
+                      <div className="health-findings">
+                        {s.findings.map((f, i) => (
+                          <div className="health-item" key={`${f.blockId}-${f.otherBlockId ?? ''}-${i}`}>
+                            <button
+                              className="health-jump"
+                              onClick={() => jump(f)}
+                              title={f.blockId ? `跳到 ${f.blockId}` : '打开笔记'}
+                            >
+                              {f.blockId ? <code>{f.blockId}</code> : null}
+                              {f.noteKey ? <span className="nk">{f.noteKey}</span> : null}
+                              {f.title ? <span className="tt">{f.title}</span> : null}
+                              {f.startLine > 0 ? <span className="ln">行 {f.startLine}</span> : null}
+                            </button>
+                            <div className="health-detail">{f.detail}</div>
+                            {f.otherBlockId ? (
+                              <button
+                                className="chip"
+                                title={`跳到对照块 ${f.otherBlockId}`}
+                                onClick={() => void openBlock(f.otherBlockId!)}
+                              >
+                                <Icon name="link" size={10} />
+                                对照 {f.otherNoteKey}
+                              </button>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : null}
+                </section>
+              )
+            })}
+          </div>
+        ) : null}
+      </div>
+    </>
+  )
+}
+
 /* ==================== 侧栏外壳 ==================== */
 
 export default function SidePane() {
@@ -855,6 +1075,7 @@ export default function SidePane() {
           [
             ['toc', 'toc', '大纲'],
             ['tree', 'tree', '目录'],
+            ['health', 'shield', '体检'],
             ['search', 'search', '检索'],
           ] as const
         ).map(([tab, icon, label]) => (
@@ -877,7 +1098,15 @@ export default function SidePane() {
           </button>
         ) : null}
       </div>
-      {sideTab === 'toc' ? <TocPanel /> : sideTab === 'tree' ? <TreePanel /> : <SearchPanel />}
+      {sideTab === 'toc' ? (
+        <TocPanel />
+      ) : sideTab === 'tree' ? (
+        <TreePanel />
+      ) : sideTab === 'health' ? (
+        <HealthPanel />
+      ) : (
+        <SearchPanel />
+      )}
     </aside>
   )
 }
