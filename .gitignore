@@ -14,6 +14,12 @@ out/
 logs/
 *.log
 
+# 保存被挡下时的编辑区草稿，本地内容，不进版本库
+drafts/
+
+# 排查用的一次性脚本与其输出，不进版本库
+.repro/
+
 # 系统文件
 .DS_Store
 Thumbs.db
