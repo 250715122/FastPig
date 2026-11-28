@@ -7,7 +7,11 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.Base64;
 import java.io.ByteArrayOutputStream;
@@ -48,8 +52,18 @@ import org.apache.logging.log4j.Logger;
 
 import com.gt.config.ConfigKeys;
 import com.gt.kb.TaxonomyGuesser;
+import com.gt.kb.chunk.ChunkProfile;
+import com.gt.kb.chunk.DefaultChunker;
+import com.gt.kb.distill.DistillWorkflow;
+import com.gt.kb.id.BlockAttributes;
 import com.gt.kb.id.BlockIdAssigner;
+import com.gt.kb.id.BlockIdCodec;
 import com.gt.kb.id.BlockIdEditorSync;
+import com.gt.kb.id.BlockIdGenerator;
+import com.gt.kb.id.BlockStatus;
+import com.gt.kb.model.KnowledgeBlock;
+import com.gt.kb.shard.ShardedNoteStore;
+import com.gt.vector.LuceneVectorSearchService.VectorSearchResult;
 import com.gt.vector.VectorSearchManager;
 import com.gt.vector.NoteH1Parser;
 
@@ -201,8 +215,14 @@ public class UnifiedNoteAppFrame extends JFrame {
                     drawShortcutGuide(g);
                 }
             }catch(Exception ignored){}
+            String mode = blockIdMode;
+            if (!"off".equals(mode)) {
+                BlockIdLinePainter.paint(this, g, "hidden".equals(mode));
+            }
         }
     };
+    /** 块 ID 注释显示模式：gray=浅灰 / off=普通 / hidden=隐藏；由 editor.blockid.display 控制。 */
+    private volatile String blockIdMode = "gray";
     private final Highlighter.HighlightPainter firstLinePainter = new DefaultHighlighter.DefaultHighlightPainter(UIColors.HIGHLIGHT_FIRST_LINE);
     private Object firstLineHighlightTag;
 
@@ -239,11 +259,21 @@ public class UnifiedNoteAppFrame extends JFrame {
     // 加载笔记时的标志位，防止加载时触发自动保存
     private volatile boolean isLoading = false;
 
+    // 上一次落盘/加载完成时编辑区的原文，用来判断有没有还没保存的字。
+    // 不能拿 current.bodyMd 反推：加载会补一个前导换行，保存又会插 ID 行，
+    // 规范化之后的结果和编辑区文本并不严格相等，脏检查就会天天误报。
+    private String savedEditorText = "";
+
+    // 保存被挡下时把编辑区抄一份到 drafts/，随后的重载就冲不掉用户敲的字
+    private com.gt.service.EditorDraftService draftService;
+
     public UnifiedNoteAppFrame(NoteRepository repository) {
         super("迅猪");
         instance = this; // 设置静态实例引用
         this.repository = repository;
         this.noteService = com.gt.service.NoteService.getInstance(repository);
+        this.draftService = new com.gt.service.EditorDraftService(
+                noteService.getFileStorage().getNotesDir());
         setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
         setSize(1100, 720);
         setLocationRelativeTo(null);
@@ -254,6 +284,7 @@ public class UnifiedNoteAppFrame extends JFrame {
         bodyArea.setForeground(themeManager.getColor("editor.foreground"));
         bodyArea.setCaretColor(themeManager.getColor("editor.caret"));
         bodyArea.setSelectionColor(themeManager.getColor("editor.selection"));
+        blockIdMode = configuredBlockIdMode();
         
         // 设置窗口背景色
         getContentPane().setBackground(UIColors.BG_PRIMARY);
@@ -467,8 +498,17 @@ public class UnifiedNoteAppFrame extends JFrame {
         classifyLabel.addMouseListener(new java.awt.event.MouseAdapter() {
             @Override public void mouseClicked(java.awt.event.MouseEvent e) { openClassifyDialog(); }
         });
+        blockStatusLabel = new JLabel("");
+        blockStatusLabel.setForeground(UIColors.TEXT_SECONDARY);
+        blockStatusLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        blockStatusLabel.setToolTipText("块属性（"
+                + AppConfig.getInstance().getString(ConfigKeys.KB_BLOCK_PROPS_HOTKEY) + "）");
+        blockStatusLabel.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mouseClicked(java.awt.event.MouseEvent e) { openBlockPropertiesAtCaret(); }
+        });
         JPanel statusRightBox = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
         statusRightBox.setOpaque(false);
+        statusRightBox.add(blockStatusLabel);
         statusRightBox.add(statusRight);
         statusRightBox.add(classifyLabel);
         statusBar = new JPanel(new BorderLayout(8, 0));
@@ -476,6 +516,9 @@ public class UnifiedNoteAppFrame extends JFrame {
         statusBar.setBorder(BorderFactory.createEmptyBorder(4,8,4,8));
         statusBar.add(statusLeft, BorderLayout.WEST);
         statusBar.add(statusRightBox, BorderLayout.EAST);
+
+        // 光标进入另一块时刷新状态栏的块状态；块列表按文档内容缓存，不会每次重切
+        bodyArea.addCaretListener(e -> scheduleBlockStatusUpdate());
 
         // 初始化页内搜索面板
         initSearchPanel();
@@ -504,10 +547,28 @@ public class UnifiedNoteAppFrame extends JFrame {
         root.getActionMap().put("saveUnified", new AbstractAction() {
             @Override public void actionPerformed(ActionEvent e) { saveUnified(true); }
         });
-        // 自动保存：10秒去抖
-        javax.swing.Timer autosaveTimer = new javax.swing.Timer(10000, e -> {
-            if (!isFirstLineStructured()) {
-                // 首行未形成"key 空格 desc"，不执行自动保存
+
+        // 程序内快捷键：块属性面板（默认 Ctrl+Alt+V，可在设置里改 kb.block.props.hotkey）
+        String propsHotkey = AppConfig.getInstance().getString(ConfigKeys.KB_BLOCK_PROPS_HOTKEY);
+        KeyStroke propsKs = null;
+        if (propsHotkey != null && !propsHotkey.isBlank()) {
+            try {
+                propsKs = KeyStroke.getKeyStroke(propsHotkey);
+            } catch (IllegalArgumentException ex) {
+                logger.warn("[快捷键] kb.block.props.hotkey 写法认不出，已忽略: {}", propsHotkey);
+            }
+        }
+        if (propsKs != null) {
+            root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(propsKs, "openBlockProperties");
+            root.getActionMap().put("openBlockProperties", new AbstractAction() {
+                @Override public void actionPerformed(ActionEvent e) { openBlockPropertiesAtCaret(); }
+            });
+        }
+        // 自动保存：去抖间隔取设置里的「自动保存间隔（秒）」，网页端早就读这个键了
+        int autosaveSeconds = AppConfig.getInstance().getInt(ConfigKeys.EDITOR_AUTOSAVE_INTERVAL);
+        javax.swing.Timer autosaveTimer = new javax.swing.Timer(autosaveSeconds * 1000, e -> {
+            // 首行未形成"key 空格 desc"，不执行自动保存；敲到首行上方的那种能回收，放行
+            if (!isFirstLineStructured() && findMisplacedKeyLine(bodyArea.getText()) < 0) {
                 return;
             }
             saveUnified(false);
@@ -831,9 +892,6 @@ public class UnifiedNoteAppFrame extends JFrame {
             @Override public void actionPerformed(ActionEvent e){ toggleSelectionToolbar(); }
         });
         
-        // 初始化 all 命令（生成所有命令的清单）
-        initializeAllCommand();
-        
         // 初始化向量检索服务
         initVectorSearch();
     }
@@ -849,11 +907,28 @@ public class UnifiedNoteAppFrame extends JFrame {
                 vsm.setBlockRepository(noteService.blockRepository());
                 vsm.initialize(UnifiedNoteAppFrame.this);
                 
-                // 设置选择回调
-                vsm.setOnSelectCallback((noteKey, h1Title) -> {
+                // 设置选择回调：有块 ID 时精确跳到块，否则退回按 H1 定位
+                vsm.setOnSelectCallback(result -> {
                     SwingUtilities.invokeLater(() -> {
-                        openNoteAndJumpToH1(noteKey, h1Title);
+                        if (result.blockId != null && !result.blockId.isEmpty()) {
+                            openNoteAndJumpToBlock(result.noteKey, result.blockId, result.startLine);
+                        } else {
+                            openNoteAndJumpToH1(result.noteKey, result.h1Title);
+                        }
                     });
+                });
+
+                // 结果列表右键：直接标状态 / 打开块属性面板
+                vsm.setGovernanceHandler(new VectorSearchPanel.GovernanceHandler() {
+                    @Override
+                    public String markStatus(VectorSearchResult result, String status) {
+                        return markBlockStatusFromSearch(result, status);
+                    }
+
+                    @Override
+                    public void openProperties(VectorSearchResult result) {
+                        openBlockPropertiesFromSearch(result);
+                    }
                 });
                 
                 // 应用主题
@@ -870,6 +945,10 @@ public class UnifiedNoteAppFrame extends JFrame {
      * 打开笔记并跳转到指定 H1 标题位置
      */
     private void openNoteAndJumpToH1(String noteKey, String h1Title) {
+        if (com.gt.kb.KbDirectory.AGGREGATE_KEY.equals(noteKey)) {
+            openKbTreeForAggregate();
+            return;
+        }
         // 清空首行输入
         clearFirstLine();
         
@@ -954,6 +1033,9 @@ public class UnifiedNoteAppFrame extends JFrame {
     private int lastRenderedSectionStart = -1;
     private javax.swing.event.DocumentListener previewDocListener; // 复用，避免每次开预览都新增一个
     private javax.swing.event.CaretListener previewCaretListener;
+    /** 分片笔记的预览分段：优先整片渲染（≤ kb.shard.max.kb），对不上或非分片时回退 H1 分节。 */
+    private List<String> previewShardTexts;
+    private String previewShardTextsFor;
     
     // 目录面板相关
     private boolean tocVisible = false; // 预览模式下目录面板默认隐藏
@@ -972,6 +1054,12 @@ public class UnifiedNoteAppFrame extends JFrame {
     private JLabel statusLeft;
     private JLabel statusRight;
     private JLabel classifyLabel;
+    private JLabel blockStatusLabel;
+    /** 状态栏块状态用的缓存：文档内容没变就不重切，光标移动是高频事件。 */
+    private String blockCacheSource;
+    private List<KnowledgeBlock> blockCache = List.of();
+    /** 块状态栏刷新去抖：每敲一个字都重切全文太贵，停手 200ms 再算一次。 */
+    private javax.swing.Timer blockStatusTimer;
     private long lastSavedAt = 0L;
     private boolean darkTheme = false;
     private Component centerComponent;
@@ -1402,6 +1490,11 @@ public class UnifiedNoteAppFrame extends JFrame {
         public void openBlock(String noteKey, String blockId, int startLine) {
             openNoteAndJumpToBlock(noteKey, blockId, startLine);
         }
+
+        @Override
+        public void openHealthReport() {
+            openKbHealthReport();
+        }
     }
 
     /** 保存/删除/恢复后让树自更新；侧栏没打开过时是空操作。 */
@@ -1409,6 +1502,31 @@ public class UnifiedNoteAppFrame extends JFrame {
         if (kbTreePanel != null) {
             kbTreePanel.scheduleRefresh();
         }
+    }
+
+    /**
+     * 「all」命令的落点：聚合笔记已退役为派生视图（{@link com.gt.kb.KbDirectory}），
+     * 不再打开那篇真笔记，改开知识库目录。
+     *
+     * 首行可能刚被用户敲成 all，先还原成当前笔记自己的「key desc」，
+     * 否则下一次保存会把正文挂到保留键 all 上。
+     */
+    private void openKbTreeForAggregate() {
+        if (current != null) {
+            String first = (current.key == null ? "" : current.key)
+                    + (current.desc != null && !current.desc.isEmpty() ? " " + current.desc : "");
+            String text = bodyArea.getText();
+            int nl = text.indexOf('\n');
+            if (!(nl < 0 ? text : text.substring(0, nl)).equals(first)) {
+                bodyArea.setText(nl < 0 ? first : first + text.substring(nl));
+                updateFirstLineHighlight();
+            }
+        }
+        if (sidebarTabs != null && kbTreePanel != null) {
+            sidebarTabs.setSelectedComponent(kbTreePanel);
+            kbTreePanel.ensureBuilt();
+        }
+        statusLeft.setText("all 聚合已退役，已打开知识库目录");
     }
     
     /**
@@ -1496,7 +1614,282 @@ public class UnifiedNoteAppFrame extends JFrame {
             scrollEditorToLine(line + 1);
         }
     }
+
+    // ==================== 块治理面板 ====================
+
+    /**
+     * 编辑区当前文本切出的知识块。
+     *
+     * 按文本缓存：光标每移动一次都要问「光标在哪个块」，整篇重切太贵；
+     * 缓存键就是全文，保存回填块 ID 后文本变了会自然重切。
+     */
+    private List<KnowledgeBlock> editorBlocks() {
+        if (current == null) {
+            return List.of();
+        }
+        String text = bodyArea.getText();
+        // 切块受笔记类型/层影响，缓存键要把它们带上：改分类但不改正文时也要重切
+        String cacheKey = current.key + '\u0000' + current.noteType + '\u0000' + current.layer + '\u0000' + text;
+        if (cacheKey.equals(blockCacheSource)) {
+            return blockCache;
+        }
+        int nl = text.indexOf('\n');
+        String body = nl < 0 ? "" : text.substring(nl + 1);
+        try {
+            blockCache = new DefaultChunker().chunk(current.key, current.desc, body,
+                    ChunkProfile.forNote(current.noteType, current.layer));
+        } catch (RuntimeException e) {
+            logger.warn("[块属性] 切块失败，状态栏暂不显示块状态: {}", e.getMessage());
+            blockCache = List.of();
+        }
+        blockCacheSource = cacheKey;
+        return blockCache;
+    }
+
+    /** 光标所在的知识块：嵌套时取包含该行的最小一块；光标在首行时返回 null。 */
+    private KnowledgeBlock currentBlockAtCaret() {
+        if (current == null) {
+            return null;
+        }
+        String text = bodyArea.getText();
+        int firstNl = text.indexOf('\n');
+        if (firstNl < 0 || bodyArea.getCaretPosition() <= firstNl) {
+            return null;
+        }
+        int lineIndex;
+        try {
+            lineIndex = bodyArea.getLineOfOffset(bodyArea.getCaretPosition());
+        } catch (Exception e) {
+            return null;
+        }
+        // chunk 的行号是 1 基正文行；编辑区第 1 行是 key desc，故光标所在正文行号 = lineIndex
+        KnowledgeBlock best = null;
+        for (KnowledgeBlock b : editorBlocks()) {
+            if (lineIndex < b.startLine() || lineIndex > b.endLine()) {
+                continue;
+            }
+            if (best == null || (b.endLine() - b.startLine()) < (best.endLine() - best.startLine())) {
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    /** 去抖刷新块状态栏：连续打字时只算最后一次，停手 200ms 后再切块。 */
+    private void scheduleBlockStatusUpdate() {
+        if (blockStatusLabel == null) {
+            return;
+        }
+        if (blockStatusTimer == null) {
+            blockStatusTimer = new javax.swing.Timer(200, e -> updateBlockStatusLabel());
+            blockStatusTimer.setRepeats(false);
+        }
+        blockStatusTimer.restart();
+    }
+
+    /** 状态栏里显示光标所在块的 ID 与状态；没有块或块还没编号时留空。 */
+    private void updateBlockStatusLabel() {
+        if (blockStatusLabel == null) {
+            return;
+        }
+        KnowledgeBlock block = currentBlockAtCaret();
+        if (block == null || !BlockIdCodec.isValidId(block.id())) {
+            blockStatusLabel.setText("");
+            return;
+        }
+        String status = BlockStatus.statusOf(bodyArea.getText(), block.id());
+        blockStatusLabel.setText("块 " + block.id() + " · " + BlockPropertiesDialog.statusLabel(status));
+        blockStatusLabel.setForeground(switch (status) {
+            case com.gt.kb.model.BlockMeta.STATUS_VERIFIED -> new Color(52, 140, 90);
+            case com.gt.kb.model.BlockMeta.STATUS_DEPRECATED,
+                 com.gt.kb.model.BlockMeta.STATUS_ARCHIVED -> new Color(184, 112, 42);
+            default -> UIColors.TEXT_SECONDARY;
+        });
+    }
+
+    /** 快捷键/状态栏入口：改光标所在块的属性。块还没有 ID 时先保存一次，让保存路径补号。 */
+    private void openBlockPropertiesAtCaret() {
+        if (current == null) {
+            JOptionPane.showMessageDialog(this, "请先打开一篇笔记", "提示", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (current.encrypted) {
+            JOptionPane.showMessageDialog(this, "私密笔记的正文只以密文落盘，改不了块属性",
+                    "提示", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        KnowledgeBlock block = currentBlockAtCaret();
+        if (block == null) {
+            JOptionPane.showMessageDialog(this, "光标不在一段知识块里：把光标放到正文某个标题段落内再试",
+                    "提示", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (!BlockIdCodec.isValidId(block.id())) {
+            if (!saveUnified(true)) {
+                return;
+            }
+            block = currentBlockAtCaret();
+        }
+        if (block == null || !BlockIdCodec.isValidId(block.id())) {
+            JOptionPane.showMessageDialog(this, "这一块保存后仍没有块 ID，暂时不能写属性",
+                    "提示", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        openBlockProperties(block);
+    }
+
+    private void openBlockProperties(KnowledgeBlock block) {
+        BlockPropertiesDialog.Patch patch = BlockPropertiesDialog.prompt(this, block, noteService,
+                historyId -> rollbackBlockFromDialog(block, historyId));
+        if (patch != null) {
+            applyBlockPatch(block, patch);
+        }
+        updateBlockStatusLabel();
+    }
+
+    /** 属性改动写回编辑区并走正常保存：未保存的正文、版本号与历史档都按同一条路径处理。 */
+    private void applyBlockPatch(KnowledgeBlock block, BlockPropertiesDialog.Patch patch) {
+        String text = bodyArea.getText();
+        String next = BlockAttributes.apply(text, block.id(),
+                patch.type(), patch.scope(), patch.supersededBy(), patch.sources());
+        next = BlockStatus.apply(next, block.id(), patch.status());
+        if (next.equals(text)) {
+            statusLeft.setText("块属性没有变化");
+            return;
+        }
+        int caret = bodyArea.getCaretPosition();
+        bodyArea.setText(next);
+        try {
+            bodyArea.setCaretPosition(Math.min(caret, bodyArea.getDocument().getLength()));
+        } catch (RuntimeException ignored) {
+        }
+        if (saveUnified(true)) {
+            ToastNotification.showSuccess(this, "已保存块属性: " + block.id());
+        }
+    }
+
+    /** 历史回滚：动真实正文前先把未保存的改动落盘，失败就取消，避免回滚把它们冲掉。 */
+    private String rollbackBlockFromDialog(KnowledgeBlock block, long historyId) {
+        if (current == null) {
+            throw new IllegalStateException("还没有打开笔记");
+        }
+        if (isEditorDirty()) {
+            int choice = JOptionPane.showConfirmDialog(this,
+                    "编辑区还有未保存的内容。回滚会用历史正文覆盖这篇笔记，先把这些改动保存下来？\n"
+                            + "选「否」将取消回滚。",
+                    "有未保存的内容", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (choice != JOptionPane.YES_OPTION) {
+                throw new IllegalStateException("已取消：编辑区还有未保存的内容");
+            }
+            if (!saveUnified(true) || isEditorDirty()) {
+                throw new IllegalStateException("当前内容没有保存成功，已取消回滚");
+            }
+        }
+        com.gt.service.NoteService.RollbackOutcome outcome = noteService.rollbackBlock(block.id(), historyId);
+        if (!outcome.changed()) {
+            return "历史正文与当前内容一致，没有改动";
+        }
+        NoteDto reloaded = noteService.load(current.id);
+        if (reloaded != null) {
+            loadNote(reloaded);
+            KnowledgeBlock after = null;
+            for (KnowledgeBlock b : editorBlocks()) {
+                if (b.id().equals(block.id())) {
+                    after = b;
+                    break;
+                }
+            }
+            if (after != null) {
+                scrollEditorToLine(after.startLine() + 1);
+            }
+        }
+        return "已把 " + block.id() + " 恢复为历史正文（" + outcome.noteKey()
+                + " v" + outcome.version() + "）";
+    }
+
+    /** 检索结果右键：改块状态。当前打开的笔记走编辑区保存，其它笔记直接走服务端保存。 */
+    private String markBlockStatusFromSearch(VectorSearchResult result, String status) {
+        String blockId = BlockIdCodec.normalizeRef(result.blockId);
+        if (!BlockIdCodec.isValidId(blockId)) {
+            throw new IllegalStateException("这条搜索结果没有块 ID，无法标记");
+        }
+        String label = BlockPropertiesDialog.statusLabel(status);
+        String title = result.h1Title == null || result.h1Title.isEmpty() ? blockId : result.h1Title;
+        if (current != null && current.key.equals(result.noteKey)) {
+            if (current.encrypted) {
+                throw new IllegalStateException("私密笔记改不了块状态");
+            }
+            String text = bodyArea.getText();
+            String next = BlockStatus.apply(text, blockId, status);
+            if (next.equals(text)) {
+                return "「" + title + "」已经是" + label;
+            }
+            int caret = bodyArea.getCaretPosition();
+            bodyArea.setText(next);
+            try {
+                bodyArea.setCaretPosition(Math.min(caret, bodyArea.getDocument().getLength()));
+            } catch (RuntimeException ignored) {
+            }
+            if (!saveUnified(true)) {
+                throw new IllegalStateException("改块状态没有保存成功");
+            }
+            return "已把「" + title + "」标为" + label;
+        }
+        noteService.updateBlockStatus(blockId, status);
+        return "已把「" + title + "」标为" + label;
+    }
+
+    /** 检索结果右键「块属性」：先把目标笔记和块位置打开，再弹面板。 */
+    private void openBlockPropertiesFromSearch(VectorSearchResult result) {
+        String blockId = BlockIdCodec.normalizeRef(result.blockId);
+        if (!BlockIdCodec.isValidId(blockId)) {
+            return;
+        }
+        if (current == null || !current.key.equals(result.noteKey)) {
+            openNoteAndJumpToBlock(result.noteKey, blockId, result.startLine);
+        }
+        if (current == null || !current.key.equals(result.noteKey)) {
+            return;
+        }
+        KnowledgeBlock block = null;
+        for (KnowledgeBlock b : editorBlocks()) {
+            if (b.id().equals(blockId)) {
+                block = b;
+                break;
+            }
+        }
+        if (block == null) {
+            ToastNotification.showWarning(this,
+                    "编辑区里找不到块 " + blockId + "（可能刚改过标题或尚未同步），请把光标放到该块后按属性快捷键");
+            return;
+        }
+        openBlockProperties(block);
+    }
     
+    /**
+     * 打开知识库体检。生成要读索引向量并两两比对，交给对话框的后台线程，窗口先出来。
+     *
+     * 报告与网页端共用同一份生成器：块目录 + 索引里已存的向量 + 点选日志，不重新 embedding，
+     * 也不改任何 note.md。落盘位置是 notes/_kb/health/，不参与云同步。
+     */
+    private void openKbHealthReport() {
+        KbHealthDialog.open(this, () -> {
+            long now = System.currentTimeMillis();
+            int days = AppConfig.getInstance().getInt(ConfigKeys.KB_HEALTH_POPULAR_DAYS);
+            java.util.Map<String, Integer> picks;
+            try (com.gt.kb.repo.SearchLog log = new com.gt.kb.repo.SearchLog(
+                    java.nio.file.Paths.get(System.getProperty("user.dir"), "searchlog.db").toString())) {
+                picks = log.pickCountsSince(now - days * 86_400_000L);
+            }
+            return com.gt.kb.govern.KbHealthReport.generate(
+                    noteService.getFileStorage().getNotesDir(),
+                    repository.findAllMetadata(),
+                    noteService.blockRepository().allCatalogRows(),
+                    VectorSearchManager.getInstance().allVectors(),
+                    picks, now);
+        }, this::openNoteAndJumpToBlock);
+    }
+
     private void toggleInAppPreview() {
         if (!previewVisible) {
             // 创建右侧 HTML 预览（离线，无JS），公式以内联图片呈现
@@ -1621,6 +2014,33 @@ public class UnifiedNoteAppFrame extends JFrame {
         return AppConfig.getInstance().getInt(key) * 1024;
     }
 
+    /**
+     * 预览按分片边界分段：当前笔记是 v2 分片且编辑区正文与磁盘分片逐字一致时，
+     * 返回覆盖光标那一片的字符区间；否则返回 null 由 H1 分节接手。
+     */
+    private int[] shardPreviewRange(String fullMd) {
+        if (current == null || current.folderPath == null || current.folderPath.isEmpty()) {
+            return null;
+        }
+        String sig = current.key + "#" + current.version + "#" + current.folderPath;
+        if (!sig.equals(previewShardTextsFor)) {
+            previewShardTextsFor = sig;
+            previewShardTexts = null;
+            try {
+                Path folder = Paths.get(current.folderPath);
+                if (Files.isDirectory(folder) && ShardedNoteStore.isSharded(folder)) {
+                    previewShardTexts = new ShardedNoteStore(folder.getParent()).shardTexts(folder);
+                }
+            } catch (Exception e) {
+                logger.debug("读取分片预览边界失败: {} - {}", current.folderPath, e.getMessage());
+            }
+        }
+        if (previewShardTexts == null || previewShardTexts.size() < 2) {
+            return null;
+        }
+        return ShardedNoteStore.previewRange(fullMd, bodyArea.getCaretPosition(), previewShardTexts);
+    }
+
     private void refreshInAppPreview() {
         if (htmlPane == null) return;
         String fullMd = bodyArea.getText();
@@ -1638,7 +2058,11 @@ public class UnifiedNoteAppFrame extends JFrame {
 
         String md;
         if (previewSectionMode) {
-            int[] range = NoteH1Parser.findSectionRange(fullMd, bodyArea.getCaretPosition());
+            // 分片边界优先：一片就是一个渲染单位；编辑区与磁盘对不上（编辑中）再按 H1 分节
+            int[] range = shardPreviewRange(fullMd);
+            if (range == null) {
+                range = NoteH1Parser.findSectionRange(fullMd, bodyArea.getCaretPosition());
+            }
             previewSectionStart = range[0];
             previewSectionEnd = range[1];
             md = fullMd.substring(range[0], range[1]);
@@ -2367,22 +2791,75 @@ public class UnifiedNoteAppFrame extends JFrame {
         int sp = s.indexOf(' ');
         if (sp > 0) { key = s.substring(0, sp).trim(); desc = s.substring(sp+1).trim(); }
         else { key = s.trim(); }
-        // 替换首行为"key 空格 desc"，其余正文保持
+        suggestPopup.setVisible(false);
+        suggestSelectedIndex = -1;
+        if (com.gt.kb.KbDirectory.AGGREGATE_KEY.equals(key)) {
+            openKbTreeForAggregate();
+            return;
+        }
+        List<NoteDto> list = repository.searchByKeyOrText(key, 1);
+        if (!list.isEmpty()) {
+            // loadNote 会整体覆盖编辑区，不必先替换首行；先过脏检查，避免丢掉上一篇没落盘的字
+            loadNote(list.get(0));
+            return;
+        }
+        // 没有这篇笔记：把首行写成选中的 key，其余正文保持，等用户保存成新建笔记
         String text = bodyArea.getText();
         int nl = text.indexOf('\n');
         String rest = nl >= 0 ? text.substring(nl) : "";
         bodyArea.setText(key + (desc.isEmpty()? "": (" " + desc)) + rest);
         updateFirstLineHighlight();
-        suggestPopup.setVisible(false);
-        suggestSelectedIndex = -1;
-        List<NoteDto> list = repository.searchByKeyOrText(key, 1);
-        if (!list.isEmpty()) {
-            loadNote(list.get(0));
+    }
+
+    /**
+     * 编辑区里还有没落盘的字时，先问一句再覆盖。
+     *
+     * 以前 loadNote 无条件 setText：用户「再过来查看」时，刚敲的内容被磁盘上的旧正文换掉，
+     * 同一时刻 undo 栈也被丢弃，字就再也找不回来了。
+     *
+     * @return false 表示用户取消，调用方不要继续覆盖编辑区
+     */
+    private boolean confirmDiscardUnsaved(String targetKey) {
+        if (isLoading) return true;
+        if (!AppConfig.getInstance().getBoolean(ConfigKeys.EDITOR_RELOAD_CONFIRM)) return true;
+        if (!isEditorDirty()) return true;
+
+        String draft = draftService.snapshot(current == null ? targetKey : current.key,
+                bodyArea.getText(), "切换笔记前未保存");
+        String from = current == null ? targetKey : current.key;
+        int choice = JOptionPane.showOptionDialog(this,
+                "「" + from + "」还有没保存的内容，继续加载「" + targetKey + "」会丢掉编辑区里没落盘的字。"
+                        + (draft == null ? "" : ("\n已抄一份草稿到：\n" + draft)),
+                "有未保存的内容", JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE,
+                null, new Object[]{"先保存再加载", "丢弃并加载", "取消"}, "取消");
+        if (choice == JOptionPane.CANCEL_OPTION || choice == JOptionPane.CLOSED_OPTION) {
+            return false;
         }
+        if (choice == JOptionPane.YES_OPTION) {
+            saveUnified(true);
+            // 还是没存上就别覆盖，否则「先保存」等于把字丢两次
+            return !isEditorDirty();
+        }
+        return true;
+    }
+
+    /** 编辑区当前文本与上一次落盘/加载的文本不一致，就是还有没保存的字。 */
+    private boolean isEditorDirty() {
+        return !bodyArea.getText().equals(savedEditorText);
+    }
+
+    /** 落盘或加载完成时打点，脏检查以此为基准。 */
+    private void markEditorSaved() {
+        savedEditorText = bodyArea.getText();
     }
 
     private void loadNote(NoteDto n){
         if (n == null) return;
+        if (com.gt.kb.KbDirectory.AGGREGATE_KEY.equals(n.key)) {
+            openKbTreeForAggregate();
+            return;
+        }
+        if (!confirmDiscardUnsaved(n.key)) return;
         isLoading = true; // 开始加载，防止触发自动保存
         try {
             // 确保从文件加载最新正文
@@ -2416,6 +2893,7 @@ public class UnifiedNoteAppFrame extends JFrame {
         bodyArea.setCaretPosition(first.length());
         updateFirstLineHighlight();
         updateEditorStatus();
+        markEditorSaved();
         } finally {
             isLoading = false; // 加载完成
         }
@@ -2438,7 +2916,9 @@ public class UnifiedNoteAppFrame extends JFrame {
             if (confirm != JOptionPane.YES_OPTION) return;
 
             com.gt.crypto.NoteEncryptionService.disable(current);
-            saveUnified(true);
+            if (!saveUnified(true)) {
+                return; // 没落盘时状态栏已经写了原因，别再盖一句「已取消私密」
+            }
             statusLeft.setText("已取消私密");
             return;
         }
@@ -2466,7 +2946,9 @@ public class UnifiedNoteAppFrame extends JFrame {
                 return;
             }
             com.gt.crypto.NoteEncryptionService.enable(current, notePwd, masterPwd);
-            saveUnified(true);
+            if (!saveUnified(true)) {
+                return;
+            }
             statusLeft.setText("已设为私密笔记");
             JOptionPane.showMessageDialog(this,
                     "笔记已加密。下次打开需要输入密码，忘记时可用主密码恢复。",
@@ -2589,12 +3071,19 @@ public class UnifiedNoteAppFrame extends JFrame {
         bodyArea.requestFocus();
         updateFirstLineHighlight();
         updateEditorStatus();
+        markEditorSaved();
         statusLeft.setText("已清空");
     }
 
-    private void saveNew(boolean manual) {
+    /**
+     * @return null 表示已经落盘；否则是没保存的原因，由 saveUnified 统一提示并留草稿
+     */
+    private String saveNew(boolean manual) {
         String[] parsed = splitFirstLineAndBody(bodyArea.getText());
-        if (parsed[1].isEmpty()) { JOptionPane.showMessageDialog(this, "首行需包含快捷命令", "校验", JOptionPane.WARNING_MESSAGE); return; }
+        if (parsed[1].isEmpty()) { return "首行需要写成「快捷命令 描述」，新建笔记才有名字"; }
+        if (com.gt.kb.KbDirectory.AGGREGATE_KEY.equals(parsed[1])) {
+            return "「all」已退役为知识库目录，不能再用作快捷命令";
+        }
         // 保存选区状态
         int selectionStart = bodyArea.getSelectionStart();
         int selectionEnd = bodyArea.getSelectionEnd();
@@ -2623,24 +3112,29 @@ public class UnifiedNoteAppFrame extends JFrame {
         updateEditorStatus();
         syncEditorAfterSave(ids, selectionStart, selectionEnd);
         refineClassificationAsync(n, bodyArea.getText());
+        return null;
     }
 
-    private void updateCurrent(boolean manual) {
+    /**
+     * @return null 表示已经落盘；否则是没保存的原因，由 saveUnified 统一提示并留草稿
+     */
+    private String updateCurrent(boolean manual) {
         if (current == null) {
             // 等价保存为新
-            saveNew(manual);
-            return;
+            return saveNew(manual);
         }
-        String[] parsed = splitFirstLineAndBody(bodyArea.getText());
-        if (parsed[1].isEmpty()) { JOptionPane.showMessageDialog(this, "首行需包含快捷命令", "校验", JOptionPane.WARNING_MESSAGE); return; }
+        // 敲在「key desc」上方的字会顶掉首行，先把它收回正文，否则下面必然判成改 key
+        String text = repairKeyLinePlacement(bodyArea.getText());
+        String[] parsed = splitFirstLineAndBody(text);
+        if (parsed[1].isEmpty()) { return "首行需要写成「快捷命令 描述」，否则认不出这篇笔记"; }
         // 保存选区状态
         int selectionStart = bodyArea.getSelectionStart();
         int selectionEnd = bodyArea.getSelectionEnd();
         String newKey = parsed[1];
         // 如果快捷命令已改变，则按"保存为新"处理；否则更新当前
         if (!newKey.equals(current.key)) {
-            JOptionPane.showMessageDialog(this, "当前版本不支持修改 key，请新建笔记后删除旧笔记。", "提示", JOptionPane.WARNING_MESSAGE);
-            return;
+            return "首行的快捷命令是 " + newKey + "，当前这篇笔记是 " + current.key
+                    + "；要换命令请新建笔记后删除旧笔记";
         }
         current.key = newKey;
         current.desc = parsed[2];
@@ -2653,6 +3147,46 @@ public class UnifiedNoteAppFrame extends JFrame {
         // 只更新状态，不重新加载文本
         updateEditorStatus();
         syncEditorAfterSave(ids, selectionStart, selectionEnd);
+        return null;
+    }
+
+    /**
+     * 把敲在首行上方的文字收回正文。
+     *
+     * 首行「key desc」是快捷命令和描述的唯一载体，用户习惯在最上面补内容，一敲回车
+     * 首行就被顶到第 2 行往下：解析出来的 key 成了正文里的第一个词，保存会被 key 校验挡掉，
+     * 而挡掉以前也当成成功，界面上照样显示「已保存」——内容就是这么丢的。
+     *
+     * @return 修正后的编辑区文本；首行本来就对、或窗口内找不到首行时原样返回
+     */
+    private String repairKeyLinePlacement(String text) {
+        int idx = findMisplacedKeyLine(text);
+        if (idx < 0) {
+            return text;
+        }
+        String repaired = com.gt.kb.text.KeyLinePlacement.reorder(text, idx);
+        int caret = com.gt.kb.text.KeyLinePlacement.mapCaret(text, idx, bodyArea.getCaretPosition());
+
+        boolean loading = isLoading;
+        isLoading = true; // 回收首行不是用户编辑，不该再触发一轮自动保存
+        try {
+            bodyArea.setText(repaired);
+            bodyArea.setCaretPosition(Math.min(caret, repaired.length()));
+            updateFirstLineHighlight();
+        } finally {
+            isLoading = loading;
+        }
+        logger.info("[保存] 已把敲在首行上方的 {} 行收回正文: key={}", idx, current.key);
+        return repaired;
+    }
+
+    /** 首行不是当前笔记的「key desc」，但前 N 行里能找到它 —— 返回它所在的行号，否则 -1。 */
+    private int findMisplacedKeyLine(String text) {
+        if (current == null) {
+            return -1;
+        }
+        return com.gt.kb.text.KeyLinePlacement.findMisplacedKeyLine(text, current.key,
+                AppConfig.getInstance().getInt(ConfigKeys.EDITOR_KEY_LINE_WINDOW));
     }
 
     /**
@@ -2673,6 +3207,7 @@ public class UnifiedNoteAppFrame extends JFrame {
             } finally {
                 isLoading = loading;
             }
+            markEditorSaved();
             return;
         }
         try {
@@ -2680,9 +3215,11 @@ public class UnifiedNoteAppFrame extends JFrame {
             bodyArea.setSelectionStart(Math.min(selectionStart, textLength));
             bodyArea.setSelectionEnd(Math.min(selectionEnd, textLength));
         } catch (Exception ignored) {}
+        markEditorSaved();
     }
 
-    private void saveUnified(boolean manual) {
+    /** @return 这次是否真的落盘了；调用方据此决定还要不要写「已保存」之类的状态 */
+    private boolean saveUnified(boolean manual) {
         // 锁定态一律不保存：此时编辑区里的内容不是这篇笔记的明文，
         // 存下去会把空内容或别的内容重新加密写回，直接毁掉原文
         if (current != null && current.encrypted && current.runtimeDek == null) {
@@ -2690,27 +3227,48 @@ public class UnifiedNoteAppFrame extends JFrame {
                 JOptionPane.showMessageDialog(this, "笔记处于锁定状态，无法保存", "提示", JOptionPane.WARNING_MESSAGE);
             }
             statusLeft.setText("已锁定，未保存");
-            return;
+            return false;
         }
+        String reason;
+        boolean isNew = (current == null);
         try{
             statusLeft.setText(manual? "保存中…" : "自动保存中…");
-            boolean isNew = (current == null);
-            if (current == null) {
-                saveNew(manual);
-            } else {
-                updateCurrent(manual);
-            }
-            lastSavedAt = System.currentTimeMillis();
-            statusLeft.setText(manual? "已保存" : "已自动保存");
-            if (isNew && current != null) {
-                statusLeft.setText(NoteDto.DEFAULT_DOMAIN.equals(current.domain)
-                        ? "已保存到待分类"
-                        : "已保存到 " + current.domain + " / " + current.topic);
-            }
-            updateEditorStatus();
-            refreshKbTree();
+            reason = isNew ? saveNew(manual) : updateCurrent(manual);
         }catch(Exception ex){
-            statusLeft.setText("保存失败（重试）");
+            logger.error("[保存] 保存异常: key={}", current == null ? "-" : current.key, ex);
+            reason = "保存出错：" + ex.getMessage();
+        }
+        if (reason != null) {
+            reportSaveAbort(reason, manual);
+            return false;
+        }
+        lastSavedAt = System.currentTimeMillis();
+        statusLeft.setText(manual? "已保存" : "已自动保存");
+        if (isNew && current != null) {
+            statusLeft.setText(NoteDto.DEFAULT_DOMAIN.equals(current.domain)
+                    ? "已保存到待分类"
+                    : "已保存到 " + current.domain + " / " + current.topic);
+        }
+        updateEditorStatus();
+        refreshKbTree();
+        return true;
+    }
+
+    /**
+     * 一个字都没落盘时不能说「已保存」。
+     * 以前校验没过只是弹个框就返回，状态栏照样写已保存，用户带着没落盘的内容切走，
+     * 下一次加载把编辑区整片换成磁盘上的旧正文，内容就这么没了。
+     */
+    private void reportSaveAbort(String reason, boolean manual) {
+        String draft = draftService.snapshot(current == null ? "" : current.key,
+                bodyArea.getText(), reason);
+        statusLeft.setText(draft == null ? "未保存：" + reason : "未保存（已留草稿）：" + reason);
+        logger.warn("[保存] 未保存: key={} 原因={}", current == null ? "-" : current.key, reason);
+        if (manual) {
+            JOptionPane.showMessageDialog(this,
+                    reason + "\n\n编辑区内容没有落盘"
+                            + (draft == null ? "，草稿也写不进去，请先复制出去。" : "，已抄一份草稿到：\n" + draft),
+                    "未保存", JOptionPane.WARNING_MESSAGE);
         }
     }
 
@@ -2733,7 +3291,9 @@ public class UnifiedNoteAppFrame extends JFrame {
         current.topic = result.topic();
         current.visibility = result.visibility();
         current.layer = result.layer();
-        saveUnified(true);
+        if (!saveUnified(true)) {
+            return; // saveUnified 已经写了「未保存：原因」，分类标签保持原样
+        }
         statusLeft.setText("分类已保存");
     }
 
@@ -2765,10 +3325,9 @@ public class UnifiedNoteAppFrame extends JFrame {
                     note.topic = guess.topic();
                     updateClassifyLabel();
                     // 正文没被动过才顺手存一次；否则留给下一次保存，避免覆盖用户正在输入的内容
-                    if (textAtSave.equals(bodyArea.getText())) {
-                        saveUnified(false);
+                    if (textAtSave.equals(bodyArea.getText()) && saveUnified(false)) {
+                        statusLeft.setText("已保存到 " + guess.domain() + " / " + guess.topic());
                     }
-                    statusLeft.setText("已保存到 " + guess.domain() + " / " + guess.topic());
                 });
             } catch (Exception e) {
                 logger.warn("[分类猜测] 失败: {}", e.getMessage());
@@ -2859,6 +3418,21 @@ public class UnifiedNoteAppFrame extends JFrame {
         }catch(Exception ignored){}
     }
 
+    private static String configuredBlockIdMode() {
+        String mode = AppConfig.getInstance().getString(ConfigKeys.EDITOR_BLOCKID_DISPLAY);
+        String v = mode == null ? "" : mode.trim().toLowerCase();
+        return switch (v) {
+            case "off", "hidden" -> v;
+            default -> "gray";
+        };
+    }
+
+    /** 设置页切换显示模式后立即生效，无需重启。 */
+    public void refreshBlockIdDisplay() {
+        blockIdMode = configuredBlockIdMode();
+        bodyArea.repaint();
+    }
+
     private void undoSoftDelete(){
         long now = System.currentTimeMillis();
         if (lastDeletedKey == null || now > lastDeletedExpireAt){
@@ -2891,6 +3465,7 @@ public class UnifiedNoteAppFrame extends JFrame {
             String time = lastSavedAt == 0 ? "" : new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date(lastSavedAt));
             statusRight.setText("" + line + ":" + col + "  |  " + len + "字  " + (time.isEmpty()? "": (" |  更新时间 " + time)));
             updateClassifyLabel();
+            scheduleBlockStatusUpdate();
         }catch(Exception ignored){}
     }
 
@@ -2903,88 +3478,15 @@ public class UnifiedNoteAppFrame extends JFrame {
                   + " / " + NoteDto.orDefault(current.topic, NoteDto.DEFAULT_TOPIC) + "]");
     }
 
-    /**
-     * 生成 all 命令的内容
-     * 格式：每行显示 "命令 - 描述"
-     */
-    private String generateAllCommandsContent() {
-        List<NoteDto> allNotes = repository.findAllCommandsAndDescriptions();
-        StringBuilder sb = new StringBuilder();
-        sb.append("# 所有命令列表\n\n");
-        sb.append("共 **").append(allNotes.size()).append("** 条命令\n\n");
-        sb.append("---\n\n");
-        
-        for (NoteDto note : allNotes) {
-            if (note.key != null && !note.key.isEmpty()) {
-                String desc = note.desc != null ? note.desc : note.title;
-                if (desc == null || desc.isEmpty()) desc = "(无描述)";
-                sb.append("- **").append(note.key).append("** — ").append(desc).append("\n");
-            }
-        }
-        
-        sb.append("\n---\n\n");
-        sb.append("*最后更新时间：").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date())).append("*\n");
-        
-        return sb.toString();
-    }
-
-    /**
-     * 初始化或更新 all 命令
-     * 在程序启动时调用，生成所有命令的清单
-     */
-    public void initializeAllCommand() {
-        try {
-            // 生成 all 命令的内容
-            String content = generateAllCommandsContent();
-            
-            // 查找是否已存在 all 命令
-            NoteDto existingAll = repository.findByKey("all");
-            
-            if (existingAll != null) {
-                // 更新现有的 all 命令
-                existingAll.desc = "所有命令列表";
-                existingAll.title = "所有命令列表";
-                existingAll.bodyMd = content;
-                existingAll.updatedAt = System.currentTimeMillis();
-                existingAll.version++;
-                repository.save(existingAll);
-                logger.debug("[all命令] 已更新");
-            } else {
-                // 创建新的 all 命令
-                NoteDto allCommand = new NoteDto();
-                allCommand.id = UUID.randomUUID().toString();
-                allCommand.key = "all";
-                allCommand.desc = "所有命令列表";
-                allCommand.title = "所有命令列表";
-                allCommand.tags = new ArrayList<>();
-                allCommand.tags.add("system");
-                allCommand.bodyMd = content;
-                allCommand.frontMatter = null;
-                long now = System.currentTimeMillis();
-                allCommand.createdAt = now;
-                allCommand.updatedAt = now;
-                allCommand.version = 1;
-                repository.save(allCommand);
-                logger.debug("[all命令] 已创建");
-            }
-        } catch (Exception e) {
-            logger.error("[all命令] 初始化失败: {}", e.getMessage(), e);
-        }
-    }
-
     // 解析首行：返回 [rawFirstLine, key, desc]
     private String[] parseFirstLine(String text){
         if (text == null) return new String[]{"","",""};
         int i = text.indexOf('\n');
         String first = i>=0? text.substring(0, i) : text;
-        String key = ""; String desc = "";
-        String t = first.trim();
-        if (!t.isEmpty()){
-            int sp = t.indexOf(' ');
-            if (sp < 0){ key = t; }
-            else { key = t.substring(0, sp).trim(); desc = t.substring(sp+1).trim(); }
-        }
-        return new String[]{first, key, desc};
+        // 语法只有一处实现：KeyLinePlacement 按任意空白切，全角空格和制表符也算分隔
+        return new String[]{first,
+                com.gt.kb.text.KeyLinePlacement.keyOf(first),
+                com.gt.kb.text.KeyLinePlacement.descOf(first)};
     }
 
     // 拆分首行+正文：返回 [firstLine, key, desc, body]
@@ -2994,19 +3496,13 @@ public class UnifiedNoteAppFrame extends JFrame {
         String first = i>=0? text.substring(0, i) : text;
         String body = i>=0? text.substring(i+1) : "";
         String[] f = parseFirstLine(first);
-        // key 校验：去除多余空白，取第一个片段
-        String key = f[1] == null ? "" : f[1].trim();
-        if (key.contains(" ")) key = key.replaceAll("\\s+"," ").split(" ")[0];
-        return new String[]{first, key, f[2], body};
+        return new String[]{first, f[1], f[2], body};
     }
 
     // 判断首行是否为 "非空key + 空格 + 非空desc" 结构
     private boolean isFirstLineStructured(){
         String[] f = parseFirstLine(bodyArea.getText());
-        String key = f[1] == null? "" : f[1].trim();
-        String desc = f[2] == null? "" : f[2].trim();
-        if (key.isEmpty() || key.contains(" ")) return false;
-        return !desc.isEmpty();
+        return !f[1].isEmpty() && !f[2].isEmpty();
     }
 
     /**
@@ -3934,6 +4430,10 @@ public class UnifiedNoteAppFrame extends JFrame {
         addSelItem(selectionToolbar, "黄底", () -> wrapSelection("<span style=\"background:yellow\">", "</span>"));
         addSelItem(selectionToolbar, "蓝字", () -> wrapSelection("<span style=\"color:#1890ff\">", "</span>"));
 
+        selectionToolbar.addSeparator();
+        // 不按层级隐藏：提炼层笔记里点它要给出「为什么这里不能提炼」，藏起来等于点了没反应
+        addSelItem(selectionToolbar, "提炼为知识…", this::distillSelection);
+
         selectionToolbarInitialized = true;
     }
 
@@ -3957,6 +4457,155 @@ public class UnifiedNoteAppFrame extends JFrame {
         });
         item.addActionListener(e -> { action.run(); bodyArea.requestFocusInWindow(); });
         menu.add(item);
+    }
+
+    // ===== 提炼：原始层日志 → 目标笔记的新块 =====
+    private static final String RESERVED_ALL_KEY = "all";
+
+    /**
+     * 把日志里选中的一段提炼成目标笔记中的新块。
+     *
+     * 顺序有讲究：先落盘编辑区（来源块 ID 必须已经在文件里），再定位块、弹框选目标，
+     * 最后写入新块并回链。新块自带 ID 行且写了 src=，落盘时补 ID 的那一遍不会换掉它。
+     */
+    private void distillSelection() {
+        if (current == null) {
+            return;
+        }
+        if (!NoteDto.LAYER_RAW.equals(NoteDto.normalizeLayer(current.layer))) {
+            JOptionPane.showMessageDialog(this,
+                    "「提炼为知识」从原始层笔记出发（日志、工作记录）。\n这篇属于提炼层，直接写正文即可。",
+                    "提炼为知识", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        // 新块的 src 指向选中的块：这个块 ID 必须先落盘，否则提炼出来的是悬空引用
+        if (isEditorDirty() && !saveUnified(true)) {
+            return;
+        }
+        int selStart = bodyArea.getSelectionStart();
+        int selEnd = bodyArea.getSelectionEnd();
+        String selection = selStart < selEnd ? bodyArea.getSelectedText() : null;
+        if (selection == null || selection.isBlank()) {
+            JOptionPane.showMessageDialog(this, "先选中要提炼的文字，再点「提炼为知识…」。",
+                    "提炼为知识", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        String text = bodyArea.getText();
+        int bodyStart = text.indexOf('\n') + 1;
+        if (bodyStart <= 0 || selStart < bodyStart) {
+            JOptionPane.showMessageDialog(this, "首行是快捷命令，提炼要选中正文里的内容。",
+                    "提炼为知识", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        int bodyLine = 1;
+        for (int i = bodyStart; i < selStart; i++) {
+            if (text.charAt(i) == '\n') {
+                bodyLine++;
+            }
+        }
+        var sourceOpt = DistillWorkflow.blockAt(current, bodyLine);
+        if (sourceOpt.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "选中的位置不在任何知识块里，无法确定来源块。",
+                    "提炼为知识", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        KnowledgeBlock source = sourceOpt.get();
+
+        List<String> targetKeys = new ArrayList<>();
+        for (NoteDto n : repository.findAllMetadata()) {
+            if (n.key == null || n.key.isBlank() || n.encrypted) {
+                continue;
+            }
+            // 提炼的终点是提炼层；落到另一篇原始日志里会被整篇合并，新块 ID 也成不了独立块
+            if (!NoteDto.LAYER_CURATED.equals(NoteDto.normalizeLayer(n.layer))) {
+                continue;
+            }
+            if (RESERVED_ALL_KEY.equals(n.key) || n.key.equals(current.key)) {
+                continue;
+            }
+            targetKeys.add(n.key);
+        }
+        KbDistillDialog.Target target = KbDistillDialog.prompt(this, source, selection, targetKeys);
+        if (target == null) {
+            return;
+        }
+        NoteDto dest = noteService.loadByKey(target.noteKey());
+        if (dest == null) {
+            JOptionPane.showMessageDialog(this, "目标笔记不存在：" + target.noteKey(),
+                    "提炼为知识", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (dest.deleted || dest.key.equals(current.key)) {
+            JOptionPane.showMessageDialog(this, "不能提炼回这篇日志本身，请选另一篇笔记。",
+                    "提炼为知识", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (dest.encrypted) {
+            JOptionPane.showMessageDialog(this, "目标笔记是私密笔记，正文需要解锁才能追加内容。",
+                    "提炼为知识", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (!NoteDto.LAYER_CURATED.equals(NoteDto.normalizeLayer(dest.layer))) {
+            JOptionPane.showMessageDialog(this, "目标笔记属于原始层，提炼要落到提炼层笔记。\n"
+                            + "可在状态栏分类面板里改这篇笔记的 layer。",
+                    "提炼为知识", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        boolean sourceHasId = BlockIdCodec.isValidId(source.id())
+                && BlockAttributes.hasIdLine(current.bodyMd, source.id());
+        String newId = freshBlockId(dest);
+        Map<String, String> attrs = new LinkedHashMap<>();
+        if (sourceHasId) {
+            attrs.put(BlockIdCodec.ATTR_SOURCES, source.id());
+        }
+        String idLine = BlockIdCodec.format(new BlockIdCodec.IdLine(newId, attrs));
+        String section = DistillWorkflow.render(target.title(), selection, idLine, DistillWorkflow.template());
+        String trimmed = dest.bodyMd == null ? "" : dest.bodyMd.stripTrailing();
+        dest.bodyMd = (trimmed.isEmpty() ? "" : trimmed + "\n\n") + section.strip() + "\n";
+        dest.updatedAt = System.currentTimeMillis();
+        try {
+            noteService.save(dest);
+        } catch (RuntimeException e) {
+            logger.error("[提炼] 写入目标笔记失败: key={}", dest.key, e);
+            JOptionPane.showMessageDialog(this, "写入目标笔记失败：" + e.getMessage(),
+                    "提炼为知识", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        boolean linked = false;
+        if (sourceHasId && AppConfig.getInstance().getBoolean(ConfigKeys.KB_DISTILL_BACKLINK)) {
+            String next = BlockAttributes.withBacklink(current.bodyMd, source.id(), newId);
+            if (!next.equals(current.bodyMd)) {
+                current.bodyMd = next;
+                current.updatedAt = System.currentTimeMillis();
+                try {
+                    noteService.save(current);
+                    linked = true;
+                } catch (RuntimeException e) {
+                    logger.warn("[提炼] 回链写入失败: key={} - {}", current.key, e.getMessage());
+                }
+            }
+        }
+
+        refreshKbTree();
+        if (linked) {
+            loadNote(current); // 回链改的是原块 ID 行，重载编辑区才看得到
+        }
+        statusLeft.setText("已提炼到 " + dest.key + " · " + newId
+                + (linked ? "（原块已加回链）" : sourceHasId ? "" : "（原块还没有块 ID，未写 src/回链）"));
+        logger.info("[提炼] {} 块 {} → {} 新块 {} src={} 回链={}",
+                current.key, source.id(), dest.key, newId, sourceHasId, linked);
+    }
+
+    /** 新块 ID：避开目标笔记已有的和全局块目录占用的，落盘补 ID 的那一遍才不会把它换掉。 */
+    private String freshBlockId(NoteDto target) {
+        Set<String> used = new HashSet<>();
+        for (KnowledgeBlock b : noteService.blockRepository().listBlocks(target.key)) {
+            used.add(b.id());
+        }
+        return BlockIdGenerator.next(id -> used.contains(id)
+                || noteService.blockRepository().isIdTakenByOtherNote(id, target.key));
     }
 
     private void toggleSelectionToolbar(){

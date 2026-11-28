@@ -19,9 +19,17 @@ import java.util.function.Consumer;
  */
 public class VectorSearchPanel extends JWindow {
     
+    /** 右键治理回调：面板只管界面，改状态与打开属性面板由主窗口实现。 */
+    public interface GovernanceHandler {
+        /** @return 状态栏提示语；抛异常表示失败。 */
+        String markStatus(VectorSearchResult result, String status);
+        void openProperties(VectorSearchResult result);
+    }
+
     private JList<VectorSearchResult> resultList;
     private DefaultListModel<VectorSearchResult> listModel;
     private Consumer<VectorSearchResult> onSelectCallback;
+    private GovernanceHandler governance;
     private JLabel statusLabel;
     
     // 主题颜色
@@ -75,12 +83,29 @@ public class VectorSearchPanel extends JWindow {
         resultList.setBorder(null);
         resultList.setFocusable(false); // 禁止列表获取焦点
         
-        // 列表选择事件
+        // 列表选择事件；右键弹出块治理菜单
         resultList.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
+                if (SwingUtilities.isRightMouseButton(e)) {
+                    return;
+                }
                 if (e.getClickCount() == 2 || e.getClickCount() == 1) {
                     selectCurrent();
+                }
+            }
+
+            @Override
+            public void mousePressed(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    showGovernanceMenu(e);
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    showGovernanceMenu(e);
                 }
             }
         });
@@ -192,6 +217,11 @@ public class VectorSearchPanel extends JWindow {
      */
     public void setOnSelectCallback(Consumer<VectorSearchResult> callback) {
         this.onSelectCallback = callback;
+    }
+
+    /** 主窗口注入治理回调后，右键菜单才会启用块治理项。 */
+    public void setGovernanceHandler(GovernanceHandler handler) {
+        this.governance = handler;
     }
     
     /**
@@ -316,6 +346,60 @@ public class VectorSearchPanel extends JWindow {
             onSelectCallback.accept(selected);
         }
     }
+
+    /**
+     * 右键菜单：在结果列表上直接做块治理，不必先跳进笔记。
+     *
+     * 命中的是笔记名文档（blockId 为空）时没有可治理的块，菜单项全部置灰。
+     */
+    private void showGovernanceMenu(MouseEvent e) {
+        int index = resultList.locationToIndex(e.getPoint());
+        if (index < 0 || index >= listModel.size()) {
+            return;
+        }
+        resultList.setSelectedIndex(index);
+        VectorSearchResult result = listModel.get(index);
+        boolean hasBlock = result.blockId != null && !result.blockId.isEmpty();
+
+        JPopupMenu menu = new JPopupMenu();
+        menu.setBackground(backgroundColor);
+        menu.setBorder(BorderFactory.createLineBorder(borderColor));
+        menu.add(menuItem("标为已验证", hasBlock, () -> markStatus(result, BlockMeta.STATUS_VERIFIED)));
+        menu.add(menuItem("标为已废弃", hasBlock, () -> markStatus(result, BlockMeta.STATUS_DEPRECATED)));
+        menu.add(menuItem("标回草稿", hasBlock, () -> markStatus(result, BlockMeta.STATUS_DRAFT)));
+        menu.addSeparator();
+        menu.add(menuItem("块属性…", hasBlock && governance != null, () -> {
+            if (governance != null) {
+                hidePanel();
+                governance.openProperties(result);
+            }
+        }));
+        menu.show(resultList, e.getX(), e.getY());
+    }
+
+    private JMenuItem menuItem(String text, boolean enabled, Runnable action) {
+        JMenuItem item = new JMenuItem(text);
+        item.setEnabled(enabled);
+        item.setFont(item.getFont().deriveFont(12f));
+        item.setBackground(backgroundColor);
+        item.setForeground(enabled ? foregroundColor : new Color(130, 130, 130));
+        item.addActionListener(a -> action.run());
+        return item;
+    }
+
+    private void markStatus(VectorSearchResult result, String status) {
+        if (governance == null) {
+            return;
+        }
+        try {
+            String message = governance.markStatus(result, status);
+            result.status = status;
+            statusLabel.setText(message);
+            resultList.repaint();
+        } catch (RuntimeException ex) {
+            statusLabel.setText("标记失败：" + ex.getMessage());
+        }
+    }
     
     /**
      * 应用主题
@@ -394,7 +478,9 @@ public class VectorSearchPanel extends JWindow {
                 }
             }
             if (BlockMeta.STATUS_DEPRECATED.equals(result.status)) {
-                leftText.append("（已废弃）");
+                leftText.append(result.supersededBy == null || result.supersededBy.isEmpty()
+                        ? "（已废弃）"
+                        : "（已废弃 → " + result.supersededBy + "）");
             }
             
             JLabel leftLabel = new JLabel(leftText.toString());

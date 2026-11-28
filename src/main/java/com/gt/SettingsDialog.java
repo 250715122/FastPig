@@ -1,6 +1,9 @@
 package com.gt;
 
 import com.gt.config.ConfigKeys;
+import com.gt.kb.SnapshotExporter;
+import com.gt.kb.shard.StorageMigrationV2;
+import com.gt.storage.NoteFileStorage;
 import com.gt.vector.VectorSearchManager;
 
 import javax.swing.*;
@@ -160,7 +163,7 @@ public class SettingsDialog extends JDialog {
         contentPanel.add(hotkeyPanel, "全局热键");
         contentPanel.add(searchPanel, "检索");
         contentPanel.add(indexPanel, "索引");
-        contentPanel.add(kbPanel, "知识库");
+        contentPanel.add(kbPanelWithActions(), "知识库");
         contentPanel.add(aboutPanel, "关于");
         
         // 底部按钮
@@ -169,6 +172,152 @@ public class SettingsDialog extends JDialog {
         applyButton = UIComponents.createSecondaryButton("应用");
     }
     
+    /**
+     * 知识库配置页 = 配置表单 + 迁移入口。迁移本身要先 dry-run、再自动备份，
+     * 所以按钮只负责串起这两步，真正的写盘逻辑在 StorageMigrationV2 里。
+     */
+    private JPanel kbPanelWithActions() {
+        JPanel wrapper = new JPanel(new BorderLayout(0, 10));
+        wrapper.setOpaque(false);
+        wrapper.add(kbPanel, BorderLayout.CENTER);
+        JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        row.setOpaque(false);
+        JButton migrate = UIComponents.createSecondaryButton("迁移到分片存储（v2）");
+        migrate.setToolTipText("先 dry-run 规划，确认后自动备份再迁移；迁移期间请勿编辑或同步");
+        migrate.addActionListener(e -> runStorageMigration());
+        row.add(migrate);
+        JButton export = UIComponents.createSecondaryButton("导出知识快照");
+        export.setToolTipText("把 AI 档位此刻能读到的知识导出成 blocks.jsonl + by-topic；敏感规则同样生效");
+        export.addActionListener(e -> runSnapshotExport());
+        row.add(export);
+        wrapper.add(row, BorderLayout.SOUTH);
+        return wrapper;
+    }
+
+    private void runStorageMigration() {
+        int first = JOptionPane.showConfirmDialog(this,
+                "迁移会把每篇笔记的 note.md 拆成分片文件，开始前会自动备份整个 notes 目录。\n"
+                        + "缺少块 ID 的块会先补 ID（只增注释行，不改正文）。\n"
+                        + "迁移期间请勿编辑笔记或执行云同步，完成后重启 FastPig。\n\n"
+                        + "先执行 dry-run 规划（不写任何文件）？",
+                "迁移存储格式 v2", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (first != JOptionPane.YES_OPTION) {
+            return;
+        }
+        Path notesDir = Paths.get(System.getProperty("user.dir"), "notes");
+        new SwingWorker<StorageMigrationV2.Summary, Void>() {
+            @Override
+            protected StorageMigrationV2.Summary doInBackground() {
+                StorageMigrationV2.Options options = migrationOptions(true);
+                return StorageMigrationV2.run(notesDir, options);
+            }
+
+            @Override
+            protected void done() {
+                StorageMigrationV2.Summary summary;
+                try {
+                    summary = get();
+                } catch (Exception e) {
+                    ToastNotification.showError(parent, "dry-run 失败: " + e.getMessage());
+                    return;
+                }
+                String report = StorageMigrationV2.describe(summary, true);
+                if (summary.blocked() || summary.failed() > 0) {
+                    showReport("迁移前置检查未通过", report);
+                    return;
+                }
+                int go = JOptionPane.showConfirmDialog(SettingsDialog.this,
+                        report + "\n现在开始迁移？迁移期间请不要编辑笔记或同步。",
+                        "确认迁移", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (go != JOptionPane.YES_OPTION) {
+                    return;
+                }
+                runRealMigration(notesDir);
+            }
+        }.execute();
+    }
+
+    private void runRealMigration(Path notesDir) {
+        new SwingWorker<StorageMigrationV2.Summary, Void>() {
+            @Override
+            protected StorageMigrationV2.Summary doInBackground() {
+                StorageMigrationV2.Options options = migrationOptions(false);
+                return StorageMigrationV2.run(notesDir, options);
+            }
+
+            @Override
+            protected void done() {
+                StorageMigrationV2.Summary summary;
+                try {
+                    summary = get();
+                } catch (Exception e) {
+                    ToastNotification.showError(parent, "迁移失败: " + e.getMessage());
+                    return;
+                }
+                String report = StorageMigrationV2.describe(summary, false);
+                showReport(summary.failed() == 0 && !summary.blocked() ? "迁移完成" : "迁移未全部完成", report);
+                if (summary.failed() == 0 && !summary.blocked()) {
+                    ToastNotification.showSuccess(parent, "存储格式已迁移，请重启 FastPig");
+                }
+            }
+        }.execute();
+    }
+
+    private static StorageMigrationV2.Options migrationOptions(boolean dryRun) {
+        StorageMigrationV2.Options options = new StorageMigrationV2.Options();
+        options.dryRun = dryRun;
+        options.out = new java.io.PrintStream(new java.io.ByteArrayOutputStream(), true,
+                java.nio.charset.StandardCharsets.UTF_8);
+        return options;
+    }
+
+    private void showReport(String title, String report) {
+        JTextArea area = new JTextArea(report, 18, 80);
+        area.setEditable(false);
+        area.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 13));
+        JOptionPane.showMessageDialog(this, new JScrollPane(area), title,
+                JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    /**
+     * 导出知识快照：口径与检索一致（可见性/敏感/状态过滤），产物可直接进 git 审阅。
+     */
+    private void runSnapshotExport() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("选择快照导出目录");
+        chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        Path target = chooser.getSelectedFile().toPath();
+        Path base = Paths.get(System.getProperty("user.dir")).toAbsolutePath();
+        if (SnapshotExporter.isNoteBase(target)) {
+            ToastNotification.showError(parent, "导出目录不能是笔记库或安装目录");
+            return;
+        }
+        new SwingWorker<SnapshotExporter.Result, Void>() {
+            @Override
+            protected SnapshotExporter.Result doInBackground() {
+                return SnapshotExporter.select(new NoteFileStorage(base.toString()).scanAllNotes());
+            }
+
+            @Override
+            protected void done() {
+                SnapshotExporter.Result result;
+                try {
+                    result = get();
+                    SnapshotExporter.write(target, base, result);
+                } catch (Exception e) {
+                    ToastNotification.showError(parent, "导出失败: " + e.getMessage());
+                    return;
+                }
+                SnapshotExporter.Counts c = result.counts();
+                ToastNotification.showSuccess(parent, "快照已导出: " + c.exportedNotes()
+                        + " 篇 / " + c.exportedBlocks() + " 块 → " + target);
+            }
+        }.execute();
+    }
+
     /**
      * 布局组件
      */

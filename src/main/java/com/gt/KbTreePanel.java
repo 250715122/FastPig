@@ -6,6 +6,7 @@ import com.gt.kb.Taxonomy;
 import com.gt.kb.model.BlockSummary;
 
 import javax.swing.BorderFactory;
+import javax.swing.JButton;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
@@ -53,6 +54,9 @@ public class KbTreePanel extends JPanel {
         void openNote(String noteKey);
 
         void openBlock(String noteKey, String blockId, int startLine);
+
+        /** 打开知识库体检报告；面板底部「体检」按钮调用。 */
+        void openHealthReport();
     }
 
     sealed interface Entry permits Domain, Topic, Note, Block {
@@ -139,7 +143,22 @@ public class KbTreePanel extends JPanel {
         summary.setBackground(UIColors.BG_SECONDARY);
         summary.setOpaque(true);
         summary.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
-        add(summary, BorderLayout.SOUTH);
+
+        // 底部常驻一个「体检」入口：健康报告是全局视图，挂在树面板比塞进菜单更容易发现
+        JButton health = new JButton("体检");
+        health.setFocusable(false);
+        health.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
+        health.setForeground(UIColors.TEXT_SECONDARY);
+        health.setBackground(UIColors.BG_SECONDARY);
+        health.setBorder(BorderFactory.createEmptyBorder(3, 8, 3, 8));
+        health.setToolTipText("检查待分类、超大块、近重复、悬空引用等，报告里双击条目可跳转");
+        health.addActionListener(e -> host.openHealthReport());
+
+        JPanel bottom = new JPanel(new BorderLayout());
+        bottom.setBackground(UIColors.BG_SECONDARY);
+        bottom.add(summary, BorderLayout.CENTER);
+        bottom.add(health, BorderLayout.EAST);
+        add(bottom, BorderLayout.SOUTH);
 
         setPreferredSize(new Dimension(240, 0));
         setMinimumSize(new Dimension(180, 0));

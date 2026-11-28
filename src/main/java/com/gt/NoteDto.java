@@ -22,6 +22,9 @@ public class NoteDto {
     public static final String TYPE_ESSAY = "随笔";
     public static final String TYPE_LOG = "日志";
 
+    /** 笔记与块共用的类型词表；块上留空表示继承所属笔记的 noteType。 */
+    public static final List<String> NOTE_TYPES = List.of("知识", "速查", "约定", "日志", "随笔");
+
     public String id;
     public String key;           // 可选，snippet 场景唯一
     public String title;
@@ -43,6 +46,8 @@ public class NoteDto {
     public String layer = DEFAULT_LAYER;          // curated 提炼层 / raw 原始层
     public String visibility = DEFAULT_VISIBILITY;// ai / human / private
     public List<String> aliases = new ArrayList<>(); // key 改名后保留旧名
+    // 分片策略：留空按内容推断（日志/raw → year），v1 单文件笔记不落这个字段
+    public String shardPolicy;
 
     // ===== 私密笔记（AES-GCM 信封加密）=====
     // 以下字段全部明文存放于 front matter：它们不是机密，且云同步的版本/删除判定
@@ -97,10 +102,7 @@ public class NoteDto {
         if (value == null) {
             return DEFAULT_NOTE_TYPE;
         }
-        return switch (value) {
-            case "知识", "速查", "约定", "日志", "随笔" -> value;
-            default -> DEFAULT_NOTE_TYPE;
-        };
+        return NOTE_TYPES.contains(value) ? value : DEFAULT_NOTE_TYPE;
     }
 
     /** 空值回退默认，用于旧文件/旧库缺字段的场景。 */

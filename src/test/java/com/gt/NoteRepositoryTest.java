@@ -46,9 +46,8 @@ public class NoteRepositoryTest {
         repo.save(newNote("all"));
         repo.save(newNote("mysql"));
 
-        // findAllCommandsAndDescriptions 是「用于生成 all 聚合」的查询，故意排除 all 本身
-        assertFalse(repo.findAllCommandsAndDescriptions().stream().anyMatch(n -> "all".equals(n.key)));
-        // 清理孤立笔记必须用不带过滤的 key 列表，否则 all 每次启动都被误判成孤立笔记删掉
+        // 清理孤立笔记必须用不带过滤的 key 列表，否则 all 每次启动都被误判成孤立笔记删掉。
+        // all 已退役，但库里的行还留着，key 口径不能因此少它。
         assertTrue(repo.findAllKeys().containsAll(Arrays.asList("all", "mysql")));
     }
 

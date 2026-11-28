@@ -70,6 +70,7 @@ public class KbTreePanelTest {
         final Map<String, List<BlockSummary>> blocks = new LinkedHashMap<>();
         final List<String> openedNotes = new ArrayList<>();
         final List<String> openedBlocks = new ArrayList<>();
+        int healthOpened;
         int metadataCalls;
         int summaryCalls;
 
@@ -103,6 +104,11 @@ public class KbTreePanelTest {
         @Override
         public void openBlock(String noteKey, String blockId, int startLine) {
             openedBlocks.add(noteKey + "/" + blockId + "@" + startLine);
+        }
+
+        @Override
+        public void openHealthReport() {
+            healthOpened++;
         }
     }
 
@@ -320,5 +326,30 @@ public class KbTreePanelTest {
         KbTreePanel panel = panel();
         panel.scheduleRefresh();
         assertEquals(0, host.metadataCalls, "防抖期内不该立刻查库");
+    }
+
+    @Test
+    public void healthButtonOpensHealthReport() {
+        KbTreePanel panel = panel();
+        panel.ensureBuilt();
+        javax.swing.JButton health = findButton(panel, "体检");
+        assertNotNull(health, "底部应常驻一个体检入口");
+        health.doClick();
+        assertEquals(1, host.healthOpened);
+    }
+
+    private static javax.swing.JButton findButton(java.awt.Component root, String text) {
+        if (root instanceof javax.swing.JButton button && text.equals(button.getText())) {
+            return button;
+        }
+        if (root instanceof java.awt.Container container) {
+            for (java.awt.Component child : container.getComponents()) {
+                javax.swing.JButton found = findButton(child, text);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 }

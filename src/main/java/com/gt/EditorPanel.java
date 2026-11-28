@@ -1,5 +1,7 @@
 package com.gt;
 
+import com.gt.config.ConfigKeys;
+
 import javax.swing.*;
 import java.awt.*;
 
@@ -11,9 +13,13 @@ public class EditorPanel extends JPanel {
     private final SettingsDialog parent;
     private final AppConfig config;
     
+    private static final String[] BLOCK_ID_MODES = {"gray", "off", "hidden"};
+    private static final String[] BLOCK_ID_LABELS = {"浅灰显示", "普通显示", "隐藏"};
+
     private JComboBox<String> fontComboBox;
     private JSpinner fontSizeSpinner;
     private JSpinner autosaveIntervalSpinner;
+    private JComboBox<String> blockIdDisplayCombo;
     
     public EditorPanel(SettingsDialog parent) {
         this.parent = parent;
@@ -71,6 +77,15 @@ public class EditorPanel extends JPanel {
         autosaveIntervalSpinner.setAlignmentX(LEFT_ALIGNMENT);
         applySpinnerTheme(autosaveIntervalSpinner);
         add(autosaveIntervalSpinner);
+        add(Box.createVerticalStrut(15));
+        
+        // 块 ID 注释显示
+        add(createSection("块 ID 注释", "知识块 ID 行可以浅灰、按普通正文显示或隐藏，保存和同步都不受影响"));
+        blockIdDisplayCombo = new JComboBox<>(BLOCK_ID_LABELS);
+        blockIdDisplayCombo.setMaximumSize(new Dimension(200, 32));
+        blockIdDisplayCombo.setAlignmentX(LEFT_ALIGNMENT);
+        blockIdDisplayCombo.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 13));
+        add(blockIdDisplayCombo);
         
         add(Box.createVerticalGlue());
     }
@@ -112,12 +127,15 @@ public class EditorPanel extends JPanel {
         fontComboBox.setSelectedItem(config.getString(AppConfig.EDITOR_FONT_NAME, "Consolas"));
         fontSizeSpinner.setValue(config.getInt(AppConfig.EDITOR_FONT_SIZE, 14));
         autosaveIntervalSpinner.setValue(config.getInt(AppConfig.EDITOR_AUTOSAVE_INTERVAL, 10));
+        String mode = config.getString(ConfigKeys.EDITOR_BLOCKID_DISPLAY.key, "gray").trim().toLowerCase();
+        blockIdDisplayCombo.setSelectedIndex(Math.max(0, java.util.Arrays.asList(BLOCK_ID_MODES).indexOf(mode)));
     }
     
     public void saveConfig() {
         config.setString(AppConfig.EDITOR_FONT_NAME, (String) fontComboBox.getSelectedItem());
         config.setInt(AppConfig.EDITOR_FONT_SIZE, (Integer) fontSizeSpinner.getValue());
         config.setInt(AppConfig.EDITOR_AUTOSAVE_INTERVAL, (Integer) autosaveIntervalSpinner.getValue());
+        config.setString(ConfigKeys.EDITOR_BLOCKID_DISPLAY.key, BLOCK_ID_MODES[Math.max(0, blockIdDisplayCombo.getSelectedIndex())]);
     }
     
     public boolean validateConfig() {
@@ -125,8 +143,7 @@ public class EditorPanel extends JPanel {
     }
     
     public void applyConfig() {
-        // TODO: 立即应用编辑器配置到主窗口
-        // 需要访问 UnifiedNoteAppFrame 的 bodyArea 来更新字体
+        parent.getParentFrame().refreshBlockIdDisplay();
     }
     
     /**
