@@ -606,6 +606,22 @@
   }
 }
 
+/* 页内查找：CSS Custom Highlight API，不改 DOM 也能给文本命中上色 */
+::highlight(fp-find) {
+  background-color: color-mix(in srgb, var(--amber) 32%, transparent);
+}
+
+::highlight(fp-find-current) {
+  background-color: color-mix(in srgb, var(--cyan) 45%, transparent);
+}
+
+/* 浏览器不支持 Highlight API 时，退化为给当前命中所在块描边 */
+.fp-find-hit {
+  outline: 2px solid color-mix(in srgb, var(--cyan) 55%, transparent);
+  outline-offset: 3px;
+  border-radius: var(--r-sm);
+}
+
 /* 跳转落点闪一下，让人看清跳到哪儿了 */
 .fp-flash {
   animation: fpFlash 1200ms var(--ease-out) both;

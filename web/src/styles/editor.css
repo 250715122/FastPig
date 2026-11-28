@@ -114,6 +114,18 @@
   background: color-mix(in srgb, var(--cyan) 42%, transparent) !important;
 }
 
+/* 页内查找命中：全部标黄，当前一处标青并描边 */
+.cm-find-match {
+  background: color-mix(in srgb, var(--amber) 26%, transparent);
+  border-radius: 2px;
+}
+
+.cm-find-match-active {
+  background: color-mix(in srgb, var(--cyan) 42%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--cyan) 60%, transparent);
+  border-radius: 2px;
+}
+
 .cm-panels {
   background: var(--surface-2) !important;
   border-color: var(--line) !important;

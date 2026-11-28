@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Compartment, EditorSelection, EditorState, type Range } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, StateEffect, StateField, type Range } from '@codemirror/state'
 import {
   EditorView,
   keymap,
@@ -21,13 +21,14 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { markdown, markdownLanguage, insertNewlineContinueMarkup, deleteMarkupBackward } from '@codemirror/lang-markdown'
 import { syntaxHighlighting, HighlightStyle, indentUnit, bracketMatching, indentOnInput } from '@codemirror/language'
-import { searchKeymap, highlightSelectionMatches, selectNextOccurrence, openSearchPanel } from '@codemirror/search'
+import { highlightSelectionMatches, selectNextOccurrence } from '@codemirror/search'
 import { closeBrackets, closeBracketsKeymap, autocompletion, completionKeymap } from '@codemirror/autocomplete'
 import { tags as t } from '@lezer/highlight'
 import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { byteLength, countLines, visibleChars } from '../lib/format'
 import { useBlocks } from '../lib/blocks'
+import { findMatches, useFind } from '../lib/find'
 
 const KU_RE = /<!--\s*ku:[^>]*-->/g
 
@@ -101,6 +102,21 @@ const markupPlugin = ViewPlugin.fromClass(
   },
   { decorations: (v) => v.decorations },
 )
+
+// 页内查找的命中装饰：由 React 侧算出位置后整批派发，文档变更时按 change 映射过渡
+const setFindMarks = StateEffect.define<Range<Decoration>[] | null>()
+
+const findMarksField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(marks, tr) {
+    let next = marks.map(tr.changes)
+    for (const e of tr.effects) {
+      if (e.is(setFindMarks)) next = e.value ? Decoration.set(e.value, true) : Decoration.none
+    }
+    return next
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
 
 const wrapCompartment = new Compartment()
 const styleCompartment = new Compartment()
@@ -202,6 +218,12 @@ export default function EditorPane() {
   const blocks = useBlocks()
   const caretLine = useStore((s) => s.caretLine)
   const viewMode = useStore((s) => s.viewMode)
+  const findOpen = useFind((s) => s.open)
+  const findQuery = useFind((s) => s.query)
+  const findCase = useFind((s) => s.caseSensitive)
+  const findIndex = useFind((s) => s.index)
+  const reportFind = useFind((s) => s.report)
+  const findScrolledRef = useRef('')
 
   const [wrap, setWrap] = useState(true)
   const [showKu, setShowKu] = useState(true)
@@ -279,11 +301,11 @@ export default function EditorPane() {
           markdown({ base: markdownLanguage, addKeymap: true, completeHTMLTags: false }),
           syntaxHighlighting(mdHighlight),
           markupPlugin,
+          findMarksField,
           placeholder('首行写「key 描述」，回车后开始正文。用 # 标题切分知识块，保存时自动补块 ID。'),
           keymap.of([
             ...closeBracketsKeymap,
             ...defaultKeymap,
-            ...searchKeymap,
             ...historyKeymap,
             ...completionKeymap,
             indentWithTab,
@@ -402,6 +424,31 @@ export default function EditorPane() {
     view.focus()
   }, [jump, ready])
 
+  // ===== 页内查找：装饰全部命中，当前命中滚动到视野中部 =====
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    if (!findOpen || !findQuery || locked) {
+      view.dispatch({ effects: setFindMarks.of(null) })
+      reportFind('editor', { count: 0, active: 0 })
+      findScrolledRef.current = ''
+      return
+    }
+    const ms = findMatches(editorText, findQuery, findCase)
+    const active = ms.length ? Math.min(findIndex, ms.length - 1) : 0
+    const ranges = ms.map((m, i) =>
+      Decoration.mark({ class: i === active ? 'cm-find-match cm-find-match-active' : 'cm-find-match' }).range(m.from, m.to),
+    )
+    view.dispatch({ effects: setFindMarks.of(ranges) })
+    reportFind('editor', { count: ms.length, active })
+    const hit = ms[active]
+    const key = `${findQuery}\u0000${findCase}\u0000${findIndex}`
+    if (hit && key !== findScrolledRef.current) {
+      findScrolledRef.current = key
+      view.dispatch({ effects: EditorView.scrollIntoView(hit.from, { y: 'center', yMargin: 60 }) })
+    }
+  }, [findOpen, findQuery, findCase, findIndex, editorText, locked, ready, reportFind])
+
   // ===== 自动保存：与桌面同口径，首行结构合法才触发 =====
   useEffect(() => {
     const seconds = system?.autosaveSeconds ?? 10
@@ -473,7 +520,7 @@ export default function EditorPane() {
           className="icon-btn sm"
           title="页内查找 (Ctrl+F)"
           aria-label="页内查找"
-          onClick={() => viewRef.current && openSearchPanel(viewRef.current)}
+          onClick={() => useFind.getState().openFind()}
         >
           <Icon name="search" size={13} />
         </button>

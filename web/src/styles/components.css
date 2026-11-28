@@ -2385,3 +2385,65 @@ button.chip.on {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
+
+/* ===== 页内查找栏 ===== */
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  flex: none;
+  animation: fadeIn 120ms var(--ease) both;
+}
+
+.find-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.find-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cyan) 16%, transparent);
+}
+
+.find-count {
+  flex: none;
+  min-width: 62px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.find-count.empty {
+  color: var(--amber);
+}
+
+.find-aa {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+@media (max-width: 900px) {
+  .find-bar {
+    padding: 5px 8px;
+  }
+
+  .find-count {
+    min-width: 48px;
+  }
+}

@@ -3,6 +3,7 @@ import { useStore } from '../lib/store'
 import { Icon } from './Icons'
 import { extractToc, renderMarkdown, renderMermaidIn, sectionRange } from '../lib/markdown'
 import { byteLength, splitHeader } from '../lib/format'
+import { useFind } from '../lib/find'
 
 /** 找到正文里离目标行最近的块元素，用于滚动同步与精确跳转。 */
 function nearestBlock(root: HTMLElement, line: number): HTMLElement | null {
@@ -20,6 +21,9 @@ function nearestBlock(root: HTMLElement, line: number): HTMLElement | null {
   return best ?? nodes[0] ?? null
 }
 
+type HighlightRegistryLike = { set: (name: string, value: unknown) => void; delete: (name: string) => void }
+type HighlightCtor = new (...ranges: Range[]) => unknown
+
 export default function PreviewPane() {
   const editorText = useStore((s) => s.editorText)
   const currentKey = useStore((s) => s.currentKey)
@@ -33,6 +37,14 @@ export default function PreviewPane() {
   const setPrivateTarget = useStore((s) => s.setPrivateTarget)
   const requestJump = useStore((s) => s.requestJump)
   const toast = useStore((s) => s.toast)
+
+  const findOpen = useFind((s) => s.open)
+  const findQuery = useFind((s) => s.query)
+  const findCase = useFind((s) => s.caseSensitive)
+  const findIndex = useFind((s) => s.index)
+  const reportFind = useFind((s) => s.report)
+  const findScrolledRef = useRef('')
+  const findFallbackRef = useRef<HTMLElement | null>(null)
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const innerRef = useRef<HTMLElement>(null)
@@ -94,6 +106,80 @@ export default function PreviewPane() {
     if (!root || locked) return
     void renderMermaidIn(root, theme)
   }, [html, theme, locked])
+
+  // 页内查找：对渲染后的文本节点命中用 CSS Highlight API 上色，当前命中滚动到视野内
+  useEffect(() => {
+    const root = innerRef.current
+    const scroller = scrollRef.current
+    if (!root || !scroller) return
+    const registry =
+      typeof CSS !== 'undefined'
+        ? ((CSS as unknown as { highlights?: HighlightRegistryLike }).highlights ?? null)
+        : null
+    const HighlightApi = (window as unknown as { Highlight?: HighlightCtor }).Highlight ?? null
+    const clear = () => {
+      registry?.delete('fp-find')
+      registry?.delete('fp-find-current')
+      if (findFallbackRef.current) {
+        findFallbackRef.current.classList.remove('fp-find-hit')
+        findFallbackRef.current = null
+      }
+    }
+    if (!findOpen || !findQuery || locked) {
+      clear()
+      reportFind('preview', { count: 0, active: 0 })
+      findScrolledRef.current = ''
+      return clear
+    }
+    const needle = findCase ? findQuery : findQuery.toLowerCase()
+    const ranges: Range[] = []
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    let node = walker.nextNode()
+    while (node && ranges.length < 1500) {
+      // 复制按钮之类的界面文案不算正文
+      if (!node.parentElement?.closest('button')) {
+        const value = node.nodeValue ?? ''
+        const hay = findCase ? value : value.toLowerCase()
+        let from = 0
+        while (ranges.length < 1500) {
+          const i = hay.indexOf(needle, from)
+          if (i < 0) break
+          const r = document.createRange()
+          r.setStart(node, i)
+          r.setEnd(node, i + needle.length)
+          ranges.push(r)
+          from = i + Math.max(1, needle.length)
+        }
+      }
+      node = walker.nextNode()
+    }
+    const active = ranges.length ? Math.min(findIndex, ranges.length - 1) : 0
+    const cur = ranges[active]
+    if (registry && HighlightApi) {
+      registry.set('fp-find', new HighlightApi(...ranges))
+      if (cur) registry.set('fp-find-current', new HighlightApi(cur))
+      else registry.delete('fp-find-current')
+    } else if (cur) {
+      const host = cur.startContainer.parentElement?.closest<HTMLElement>('[data-line]') ?? null
+      if (findFallbackRef.current && findFallbackRef.current !== host) {
+        findFallbackRef.current.classList.remove('fp-find-hit')
+      }
+      if (host) {
+        host.classList.add('fp-find-hit')
+        findFallbackRef.current = host
+      }
+    }
+    reportFind('preview', { count: ranges.length, active })
+    const key = `${findQuery}\u0000${findCase}\u0000${findIndex}`
+    if (cur && key !== findScrolledRef.current) {
+      findScrolledRef.current = key
+      const rect = cur.getBoundingClientRect()
+      const box = scroller.getBoundingClientRect()
+      const top = scroller.scrollTop + rect.top - box.top - scroller.clientHeight * 0.35
+      scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    }
+    return clear
+  }, [html, findOpen, findQuery, findCase, findIndex, locked, reportFind])
 
   // 编辑区光标 / 外部跳转 → 预览滚动
   useEffect(() => {

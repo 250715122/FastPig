@@ -3,6 +3,8 @@ import { useStore } from '../lib/store'
 import { Icon, EmptyArt } from './Icons'
 import EditorPane from './EditorPane'
 import PreviewPane from './PreviewPane'
+import FindBar from './FindBar'
+import { useFind } from '../lib/find'
 import { relTime } from '../lib/format'
 
 function Grip({ side }: { side: 'list' | 'side' }) {
@@ -216,6 +218,7 @@ export default function MainPane() {
   const mobile = useStore((s) => s.mobile)
   const dirty = useStore((s) => s.dirty)
   const unlockedKeys = useStore((s) => s.unlockedKeys)
+  const findOpen = useFind((s) => s.open)
   const [confirmDel, setConfirmDel] = useState(false)
 
   const nl = editorText.indexOf('\n')
@@ -292,6 +295,16 @@ export default function MainPane() {
                 ))}
               </div>
               <span className="status-sep status-hide-sm" />
+              <button
+                className={`icon-btn${findOpen ? ' on' : ''}`}
+                title="页内查找 (Ctrl+F)"
+                aria-label="页内查找"
+                aria-pressed={findOpen}
+                disabled={locked}
+                onClick={() => useFind.getState().openFind()}
+              >
+                <Icon name="search" size={15} />
+              </button>
               <button className="icon-btn" title="复制快捷命令" aria-label="复制快捷命令" onClick={() => void copyKey()}>
                 <Icon name="copy" size={15} />
               </button>
@@ -331,6 +344,8 @@ export default function MainPane() {
               </button>
             </div>
           </header>
+
+          <FindBar />
 
           <div className={`split mode-${viewMode}`}>
             <EditorPane />
