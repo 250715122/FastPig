@@ -135,8 +135,8 @@ public class KbClassifyApply {
             int idsAssigned = 0;
             for (Change c : plan.changes()) {
                 NoteDto note = byKey.get(c.key());
-                Path file = storage.findNoteFileByKey(c.key());
-                String bodyBefore = fileBody(file);
+                Path folder = storage.findNoteFolderByKey(c.key());
+                String bodyBefore = fileBody(storage, folder);
                 note.domain = c.domain();
                 note.topic = c.topic();
                 try {
@@ -144,7 +144,7 @@ public class KbClassifyApply {
                     idsAssigned += ids.assigned() + ids.reassigned();
                     // 必须比文件而不是内存 bodyMd：loadFromFile 已经去掉末尾换行，
                     // 拿内存比会漏掉存储层在落盘时做的首尾空白规范化。
-                    String bodyAfter = fileBody(file);
+                    String bodyAfter = fileBody(storage, folder);
                     if (!bodyBefore.strip().equals(bodyAfter.strip())) {
                         bodyChanged++;
                         System.err.println("正文文字被改动: " + c.key());
@@ -163,13 +163,19 @@ public class KbClassifyApply {
         }
     }
 
-    /** 取文件里的正文区（front matter 之后），读不到时返回空串以便比对时暴露差异。 */
-    private static String fileBody(Path file) throws IOException {
-        if (file == null || !Files.isRegularFile(file)) {
+    /** 取文件里的正文区（v1 为 front matter 之后，v2 为分片拼接），读不到时返回空串以便比对时暴露差异。 */
+    private static String fileBody(NoteFileStorage storage, Path folder) throws IOException {
+        if (folder == null) {
             return "";
         }
-        String content = Files.readString(file, StandardCharsets.UTF_8);
-        return content.substring(NoteFileStorage.bodyOffset(content));
+        // v1 必须读原文而不是 loadFromFile：那个会 trim，自检就再也看不出空白被规范化了
+        Path noteFile = folder.resolve("note.md");
+        if (Files.isRegularFile(noteFile)) {
+            String content = Files.readString(noteFile, StandardCharsets.UTF_8);
+            return content.substring(NoteFileStorage.bodyOffset(content));
+        }
+        NoteDto note = storage.loadFromFile(folder);
+        return note == null || note.bodyMd == null ? "" : note.bodyMd;
     }
 
     /** 纯函数：只算「该改哪些」，不碰磁盘，便于单测。 */

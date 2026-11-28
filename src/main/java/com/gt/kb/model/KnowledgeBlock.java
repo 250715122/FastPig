@@ -24,8 +24,6 @@ public record KnowledgeBlock(
         String contentHash,
         BlockMeta meta) {
 
-    /** 日期条目：日志类笔记按天切分。 */
-    public static final int LEVEL_DATE = 0;
     /** 无任何边界时的段落兜底切分。 */
     public static final int LEVEL_FALLBACK = -1;
 

@@ -1,6 +1,8 @@
 package com.gt.kb;
 
 import com.gt.NoteDto;
+import com.gt.kb.shard.NoteMeta;
+import com.gt.kb.shard.ShardedNoteStore;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -100,28 +102,47 @@ public class KbBootstrap {
         }
 
         List<Row> rows = new ArrayList<>();
+        ShardedNoteStore store = new ShardedNoteStore(notesDir);
         for (Path folder : folders) {
             Path noteFile = folder.resolve("note.md");
-            if (!Files.exists(noteFile)) {
+            Path metaFile = folder.resolve(NoteMeta.FILE_NAME);
+            boolean sharded = Files.isRegularFile(metaFile);
+            if (!Files.exists(noteFile) && !sharded) {
                 continue;
             }
-            String content = Files.readString(noteFile, StandardCharsets.UTF_8);
             String key = folder.getFileName().toString();
-            String desc = extractField(content, "desc");
+            String content = Files.exists(noteFile) ? Files.readString(noteFile, StandardCharsets.UTF_8) : null;
+            NoteMeta meta = sharded ? NoteMeta.read(metaFile) : null;
+            String desc = meta != null ? meta.desc : extractField(content, "desc");
             TaxonomyGuesser.Guess guess = TaxonomyGuesser.matchKeyword(taxonomy, key, desc);
+            String body = meta != null ? store.loadBody(folder) : bodyOf(content);
             rows.add(new Row(
                 key,
                 desc,
-                Files.size(noteFile),
-                extractField(content, "encrypted").equalsIgnoreCase("true"),
-                NoteDto.orDefault(extractField(content, "domain"), NoteDto.DEFAULT_DOMAIN),
-                NoteDto.orDefault(extractField(content, "topic"), NoteDto.DEFAULT_TOPIC),
-                predict(bodyOf(content)),
+                meta != null ? shardBytes(folder, meta) : Files.size(noteFile),
+                meta == null && extractField(content, "encrypted").equalsIgnoreCase("true"),
+                meta != null ? NoteDto.orDefault(meta.domain, NoteDto.DEFAULT_DOMAIN)
+                        : NoteDto.orDefault(extractField(content, "domain"), NoteDto.DEFAULT_DOMAIN),
+                meta != null ? NoteDto.orDefault(meta.topic, NoteDto.DEFAULT_TOPIC)
+                        : NoteDto.orDefault(extractField(content, "topic"), NoteDto.DEFAULT_TOPIC),
+                predict(body),
                 guess == null ? NoteDto.DEFAULT_DOMAIN : guess.domain(),
                 guess == null ? NoteDto.DEFAULT_TOPIC : guess.topic()
             ));
         }
         return rows;
+    }
+
+    private static long shardBytes(Path folder, NoteMeta meta) {
+        long total = 0;
+        for (String name : meta.shards) {
+            try {
+                total += Files.size(folder.resolve(name + ".md"));
+            } catch (IOException ignored) {
+                // 分片缺失由存储层在读取时报错，这里只统计大小
+            }
+        }
+        return total;
     }
 
     /**

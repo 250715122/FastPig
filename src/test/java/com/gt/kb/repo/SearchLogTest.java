@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -148,12 +149,88 @@ class SearchLogTest {
         }
     }
 
+    @Test
+    @DisplayName("点选记录按块聚合：同一块点两次记两笔，笔记级点选（块为空）不计入热门")
+    void pickCountsPerBlock() {
+        try (SearchLog log = open()) {
+            log.writePick("ku_aaaa2222", "kafka", "分区怎么加", "human", SearchLog.ACTOR_HUMAN);
+            log.writePick("ku_aaaa2222", "kafka", "分区加副本", "human", SearchLog.ACTOR_HUMAN);
+            log.writePick("ku_bbbb3333", "redis", "内存淘汰", "ai", "ai:mcp");
+            log.writePick("", "redis", "内存淘汰", "ai", "ai:mcp");
+
+            Map<String, Integer> counts = log.pickCountsSince(0);
+            assertEquals(2, counts.size(), counts.toString());
+            assertEquals(2, counts.get("ku_aaaa2222"));
+            assertEquals(1, counts.get("ku_bbbb3333"));
+        }
+    }
+
+    @Test
+    @DisplayName("点选记录新的在前，块/笔记/查询都留得下")
+    void recentPicksNewestFirst() {
+        try (SearchLog log = open()) {
+            log.writePick("ku_aaaa2222", "kafka", "先问的", "human", SearchLog.ACTOR_HUMAN);
+            log.writePick("ku_bbbb3333", "redis", "后问的", "ai", "ai:mcp");
+
+            List<SearchLog.Pick> picks = log.recentPicks(10);
+            assertEquals(2, picks.size());
+            assertEquals("ku_bbbb3333", picks.get(0).blockId());
+            assertEquals("redis", picks.get(0).noteKey());
+            assertEquals("后问的", picks.get(0).query());
+            assertEquals("ai", picks.get(0).tier());
+            assertEquals("ai:mcp", picks.get(0).actor());
+            assertEquals("ku_aaaa2222", picks.get(1).blockId());
+        }
+    }
+
+    @Test
+    @DisplayName("热门统计只看时间窗内的点选，旧点选不该一直霸榜")
+    void pickCountsRespectWindow() throws Exception {
+        try (SearchLog log = open()) {
+            log.writePick("ku_aaaa2222", "kafka", "陈年热点", "human", SearchLog.ACTOR_HUMAN);
+            log.writePick("ku_bbbb3333", "redis", "最近热点", "human", SearchLog.ACTOR_HUMAN);
+        }
+        backdateAllPicks(100);
+
+        try (SearchLog log = open()) {
+            log.writePick("ku_cccc4444", "mysql", "今天点的", "human", SearchLog.ACTOR_HUMAN);
+            long since = System.currentTimeMillis() - 7 * 86_400_000L;
+            Map<String, Integer> counts = log.pickCountsSince(since);
+            assertEquals(1, counts.size(), counts.toString());
+            assertEquals(1, counts.get("ku_cccc4444"));
+        }
+    }
+
+    @Test
+    @DisplayName("开关关着点选也不写")
+    void disabledPicksWriteNothing() {
+        AppConfig.getInstance().set(ConfigKeys.KB_SEARCHLOG_ENABLED, "false");
+        try (SearchLog log = open()) {
+            log.writePick("ku_aaaa2222", "kafka", "q", "human", SearchLog.ACTOR_HUMAN);
+            assertTrue(log.recentPicks(5).isEmpty());
+            assertTrue(log.pickCountsSince(0).isEmpty());
+        }
+    }
+
     /** 直接改盘上的 ts，模拟陈年记录：write() 只认当前时间，测试不该去伪造它。 */
     private void backdate(int daysAgo) throws Exception {
+        backdateTable("kb_search_log", daysAgo);
+    }
+
+    private void backdateTable(String table, int daysAgo) throws Exception {
         try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db());
-             PreparedStatement ps = conn.prepareStatement("UPDATE kb_search_log SET ts = ? WHERE rowid = (SELECT MIN(rowid) FROM kb_search_log)")) {
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE " + table + " SET ts = ? WHERE rowid = (SELECT MIN(rowid) FROM " + table + ")")) {
             ps.setLong(1, System.currentTimeMillis() - daysAgo * 86_400_000L);
             assertEquals(1, ps.executeUpdate());
+        }
+    }
+
+    private void backdateAllPicks(int daysAgo) throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db());
+             PreparedStatement ps = conn.prepareStatement("UPDATE kb_search_pick SET ts = ?")) {
+            ps.setLong(1, System.currentTimeMillis() - daysAgo * 86_400_000L);
+            assertTrue(ps.executeUpdate() >= 1);
         }
     }
 }

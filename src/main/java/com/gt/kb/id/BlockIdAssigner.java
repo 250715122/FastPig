@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -78,6 +79,48 @@ public final class BlockIdAssigner {
         return stripIds(before).equals(stripIds(after));
     }
 
+    /**
+     * 只重排 ID 注释行：删掉 drop 里的原行号，在 insertBefore 指定的原行前插入新行，
+     * 其余行与行尾符逐字保留。行号按原正文 0 基计，允许等于原行数（追加到文末）。
+     *
+     * 重切分迁移把旧块的 ID 行搬到新块开头时用它；落盘前照例用
+     * {@link #preservesText} 自检。
+     */
+    public static String rewriteIdLines(String body, Set<Integer> drop, Map<Integer, String> insertBefore) {
+        if (body == null || body.isEmpty() || (drop.isEmpty() && insertBefore.isEmpty())) {
+            return body;
+        }
+        Lines out = Lines.of(body);
+        int n = out.text.size();
+        // 从后往前处理，原行号才不会被已插入的行推偏
+        for (int i = n; i >= 0; i--) {
+            boolean inserted = insertBefore.containsKey(i);
+            if (inserted) {
+                out.insert(i, insertBefore.get(i), out.separatorAt(i));
+            }
+            if (i < n && drop.contains(i)) {
+                removeLine(out, inserted ? i + 1 : i);
+            }
+        }
+        return out.join();
+    }
+
+    /**
+     * 删除一行连同它的行尾符。
+     *
+     * 文末追加的 ID 行会向上一条借一个行尾符（见 {@link #insertMissingIds}），
+     * 删它时要把借的也还掉，否则会凭空多出一行空行。
+     */
+    private static void removeLine(Lines out, int at) {
+        boolean last = at == out.text.size() - 1;
+        boolean noSep = out.sep.get(at).isEmpty();
+        out.text.remove(at);
+        out.sep.remove(at);
+        if (last && noSep && at > 0) {
+            out.sep.set(at - 1, "");
+        }
+    }
+
     private static final Pattern EOL = Pattern.compile("\r\n|\r|\n");
 
     private static String stripIds(String text) {
@@ -142,7 +185,7 @@ public final class BlockIdAssigner {
             if (idx < 0 || idx >= lines.length) {
                 continue;
             }
-            boolean titled = DefaultChunker.isBoundaryTitle(lines[idx], idx == 0 || lines[idx - 1].isBlank());
+            boolean titled = DefaultChunker.isBoundaryTitle(lines[idx]);
             insertions.add(titled ? idx + 1 : idx);
         }
         if (insertions.isEmpty()) {

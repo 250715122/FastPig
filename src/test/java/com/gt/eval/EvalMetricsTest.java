@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EvalMetricsTest {
 
@@ -17,12 +19,20 @@ class EvalMetricsTest {
         return new EvalQueries.Expect(note, null);
     }
 
+    private static EvalQueries.Expect blockId(String id) {
+        return new EvalQueries.Expect(null, null, id);
+    }
+
     private static EvalMetrics.Hit hit(String note, String title) {
-        return new EvalMetrics.Hit(note, title, title);
+        return new EvalMetrics.Hit(note, "", title, title);
     }
 
     private static EvalMetrics.Hit section(String note, String blockTitle, String sectionTitle) {
-        return new EvalMetrics.Hit(note, blockTitle, sectionTitle);
+        return new EvalMetrics.Hit(note, "", blockTitle, sectionTitle);
+    }
+
+    private static EvalMetrics.Hit blockHit(String note, String id, String title) {
+        return new EvalMetrics.Hit(note, id, title, title);
     }
 
     @Test
@@ -34,6 +44,64 @@ class EvalMetricsTest {
         assertEquals(1, EvalMetrics.firstHitRank(ranked,
                 List.of(block("rabbitmq", "Centos7安装RabbitMQ")), false));
         assertEquals(0, EvalMetrics.firstHitRank(ranked, List.of(block("rabbitmq", "创建用户")), true));
+    }
+
+    @Test
+    void blockExpectIgnoresSectionTitleAndMatchesParentIdentity() {
+        List<EvalMetrics.Hit> ranked = List.of(
+                blockHit("other", "ku_other", "无关"),
+                new EvalMetrics.Hit("rabbitmq", "ku_rabbitmq", "Centos7安装RabbitMQ", "配置shovel"));
+        assertEquals(2, EvalMetrics.firstHitRank(ranked, List.of(blockId("ku_rabbitmq")), false));
+        assertEquals(2, EvalMetrics.firstHitRank(ranked, List.of(blockId("ku_rabbitmq")), true));
+    }
+
+    @Test
+    void blockExpectMatchesIndexSegmentViaParentId() {
+        List<EvalMetrics.Hit> ranked = List.of(blockHit("linux", "ku_cpsmzr3w#p2", "查看目录占用空间"));
+        assertEquals(1, EvalMetrics.firstHitRank(ranked, List.of(blockId("ku_cpsmzr3w")), false));
+    }
+
+    @Test
+    void blockExpectCanConstrainNote() {
+        List<EvalMetrics.Hit> ranked = List.of(blockHit("ubuntu", "ku_cpsmzr3w", "同 ID 但别的笔记"));
+        assertEquals(0, EvalMetrics.firstHitRank(ranked,
+                List.of(new EvalQueries.Expect("linux", null, "ku_cpsmzr3w")), false));
+        assertEquals(1, EvalMetrics.firstHitRank(ranked,
+                List.of(new EvalQueries.Expect("ubuntu", null, "ku_cpsmzr3w")), false));
+    }
+
+    @Test
+    void noteNameDocumentDoesNotSatisfyBlockExpect() {
+        List<EvalMetrics.Hit> ranked = List.of(hit("linux", "__NOTE_NAME__"));
+        assertEquals(0, EvalMetrics.firstHitRank(ranked, List.of(blockId("ku_cpsmzr3w")), false));
+    }
+
+    @Test
+    void answerableComparesBodyContainmentNotBlockId() {
+        List<String> contents = List.of("不相关", "第一行\r\n第二行\r\n第三行");
+        assertTrue(EvalMetrics.containsAny(contents, List.of("第一行\n第二行\n第三行")));
+        assertFalse(EvalMetrics.containsAny(contents, List.of("第一行\n第二行\n第三行\n第四行")));
+        assertTrue(EvalMetrics.containsAny(contents, List.of("找不到", "第三行")));
+    }
+
+    @Test
+    void maskedOrEmptyBodyIsNotAnswerable() {
+        assertFalse(EvalMetrics.containsAny(List.of("密码是 ***"), List.of("密码是 abc123")));
+        assertFalse(EvalMetrics.containsAny(List.of("任意"), List.of("")));
+        assertFalse(EvalMetrics.containsAny(List.of(), List.of("正文")));
+    }
+
+    @Test
+    void answerSummaryAndKindGrouping() {
+        List<EvalMetrics.Answer> answers = List.of(
+                new EvalMetrics.Answer("q1", "精确命令", true),
+                new EvalMetrics.Answer("q2", "精确命令", false),
+                new EvalMetrics.Answer("q3", "概念", true));
+        Map<String, EvalMetrics.AnswerSummary> groups = EvalMetrics.groupAnswersByKind(answers);
+        assertEquals(List.of(EvalMetrics.ALL, "精确命令", "概念"), List.copyOf(groups.keySet()));
+        assertEquals(2.0 / 3, groups.get(EvalMetrics.ALL).rate(), 1e-9);
+        assertEquals(0.5, groups.get("精确命令").rate(), 1e-9);
+        assertEquals(1.0, groups.get("概念").rate(), 1e-9);
     }
 
     @Test

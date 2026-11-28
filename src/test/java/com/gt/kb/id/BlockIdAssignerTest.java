@@ -21,8 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class BlockIdAssignerTest {
 
-    private static final ChunkProfile DEFAULT = new ChunkProfile(false, 1500, 800, 100, 30);
-    private static final ChunkProfile SMALL = new ChunkProfile(false, 200, 100, 20, 10);
+    private static final ChunkProfile DEFAULT = new ChunkProfile(false, 1500, 800, 100, 1);
+    private static final ChunkProfile SMALL = new ChunkProfile(false, 200, 100, 20, 1);
     private static final DefaultChunker CHUNKER = new DefaultChunker();
 
     private static String fixture(String name) {
@@ -247,5 +247,64 @@ public class BlockIdAssignerTest {
         assertEquals(1, idLines(out).size());
         assertTrue(out.endsWith("\n" + body), out);
         assertTrue(BlockIdMigration.sameTextIgnoringIds(body, out));
+    }
+
+    // ==================== rewriteIdLines ====================
+
+    @Test
+    public void rewriteReplacesIdLineInPlace() {
+        String body = "# 甲\n<!-- ku:aaaa2222 -->\n\n正文。\n";
+        String out = BlockIdAssigner.rewriteIdLines(body, Set.of(1),
+                java.util.Map.of(1, "<!-- ku:bbbb3333 -->"));
+        assertEquals("# 甲\n<!-- ku:bbbb3333 -->\n\n正文。\n", out);
+        assertTrue(BlockIdAssigner.preservesText(body, out));
+    }
+
+    @Test
+    public void rewriteMovesIdToBlockHead() {
+        String body = "# 甲\n\n正文甲。\n<!-- ku:aaaa2222 -->\n\n# 乙\n\n正文乙。\n";
+        String out = BlockIdAssigner.rewriteIdLines(body, Set.of(3),
+                java.util.Map.of(0 + 1, "<!-- ku:aaaa2222 -->"));
+        assertEquals("# 甲\n<!-- ku:aaaa2222 -->\n\n正文甲。\n\n# 乙\n\n正文乙。\n", out);
+        assertTrue(BlockIdAssigner.preservesText(body, out));
+    }
+
+    @Test
+    public void rewriteKeepsMixedLineEndings() {
+        String body = "# 甲\r\n<!-- ku:aaaa2222 -->\r\n\r\n正文甲。\n\n# 乙\r\n\r\n正文乙。";
+        String out = BlockIdAssigner.rewriteIdLines(body, Set.of(1),
+                java.util.Map.of(1, "<!-- ku:aaaa2222 -->"));
+        assertEquals(body, out, "原行与插入行内容一致时整篇应逐字不变");
+        assertTrue(BlockIdAssigner.preservesText(body, out));
+
+        String moved = BlockIdAssigner.rewriteIdLines(body, Set.of(1),
+                java.util.Map.of(0, "<!-- ku:cccc4444 -->"));
+        assertTrue(moved.startsWith("<!-- ku:cccc4444 -->\r\n# 甲\r\n"));
+        assertTrue(BlockIdAssigner.preservesText(body, moved));
+    }
+
+    @Test
+    public void rewriteAppendsIdAtEndOfBodyWithoutTrailingNewline() {
+        String body = "# 只有标题";
+        String out = BlockIdAssigner.rewriteIdLines(body, Set.of(),
+                java.util.Map.of(1, "<!-- ku:aaaa2222 -->"));
+        assertEquals("# 只有标题\n<!-- ku:aaaa2222 -->", out);
+        assertTrue(BlockIdAssigner.preservesText(body, out));
+    }
+
+    @Test
+    public void rewriteDropsTrailingIdAndReturnsBorrowedEol() {
+        String body = "# 甲\n<!-- ku:aaaa2222 -->";
+        String out = BlockIdAssigner.rewriteIdLines(body, Set.of(1), java.util.Map.of());
+        assertEquals("# 甲", out);
+        assertTrue(BlockIdAssigner.preservesText(body, out));
+    }
+
+    @Test
+    public void rewriteWithNothingToDoReturnsBodyAsIs() {
+        String body = "# 甲\n\n正文。\n";
+        assertEquals(body, BlockIdAssigner.rewriteIdLines(body, Set.of(), java.util.Map.of()));
+        assertNull(BlockIdAssigner.rewriteIdLines(null, Set.of(), java.util.Map.of()));
+        assertEquals("", BlockIdAssigner.rewriteIdLines("", Set.of(0), java.util.Map.of(0, "x")));
     }
 }

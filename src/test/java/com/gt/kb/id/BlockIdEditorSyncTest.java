@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 public class BlockIdEditorSyncTest {
 
-    private static final ChunkProfile DEFAULT = new ChunkProfile(false, 1500, 800, 100, 30);
+    private static final ChunkProfile DEFAULT = new ChunkProfile(false, 1500, 800, 100, 1);
     private static final String FIRST = "mysql MySQL 运维";
 
     private static final List<String> BODIES = List.of(

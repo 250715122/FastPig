@@ -1,6 +1,8 @@
 package com.gt.storage;
 
 import com.gt.NoteDto;
+import com.gt.kb.shard.ShardedNoteStore;
+import com.gt.kb.shard.StorageFormat;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -31,6 +33,7 @@ public class NoteFileStorage {
     private static NoteFileStorage instance;
 
     private final Path notesDir;
+    private final ShardedNoteStore shardStore;
     private static final String NOTE_FILE_NAME = "note.md";
     private static final String ASSETS_DIR_NAME = "assets";
     private static final DateTimeFormatter ISO_FORMATTER = 
@@ -46,7 +49,20 @@ public class NoteFileStorage {
 
     public NoteFileStorage(String basePath) {
         this.notesDir = Paths.get(basePath, "notes");
+        this.shardStore = new ShardedNoteStore(notesDir);
+        com.gt.kb.govern.SensitiveRules.bind(this.notesDir);
         ensureNotesDir();
+    }
+
+    /** 分片存储（v2）的读写入口；单篇是否 v2 以该文件夹下有没有 _meta.yaml 为准。 */
+    public ShardedNoteStore getShardStore() {
+        return shardStore;
+    }
+
+    /** 这篇笔记当前是不是分片目录（v2）。 */
+    public boolean isShardedNote(String key) {
+        Path folder = findNoteFolderByKey(key);
+        return ShardedNoteStore.isSharded(folder);
     }
 
     public static synchronized NoteFileStorage getInstance() {
@@ -132,6 +148,15 @@ public class NoteFileStorage {
                 Files.createDirectories(folderPath);
             }
 
+            // 私密笔记的正文是密文，切不出知识块，永远保持 v1 单文件。
+            // 普通笔记：已经迁移的文件夹，或整库已切到 v2 后新建的笔记，走分片存储。
+            boolean sharded = !note.encrypted && (ShardedNoteStore.isSharded(folderPath)
+                    || (!Files.isRegularFile(noteFilePath) && StorageFormat.isV2(notesDir)));
+            if (sharded) {
+                shardStore.save(note, folderPath);
+                return;
+            }
+
             // 构建文件内容
             String content = buildNoteContent(note);
 
@@ -202,6 +227,15 @@ public class NoteFileStorage {
      * 从文件夹加载笔记
      */
     public NoteDto loadFromFile(Path folderPath) {
+        if (ShardedNoteStore.isSharded(folderPath)) {
+            try {
+                return shardStore.load(folderPath);
+            } catch (IOException e) {
+                logger.error("[NoteFileStorage] 读取分片笔记失败: " + e.getMessage());
+                return null;
+            }
+        }
+
         Path noteFilePath = folderPath.resolve(NOTE_FILE_NAME);
 
         if (!Files.exists(noteFilePath)) {
@@ -216,6 +250,15 @@ public class NoteFileStorage {
                     logger.error("[NoteFileStorage] 读取笔记失败: " + e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 通过 key 加载笔记（v1 单文件与 v2 分片都走这里）。
+     * 目录名是 key 简化后的结果，可能撞名；调用方拿到 dto 后应核对 id 再决定是否采用。
+     */
+    public NoteDto loadByKey(String key) {
+        Path folder = findNoteFolderByKey(key);
+        return folder == null ? null : loadFromFile(folder);
     }
 
     /**
@@ -235,7 +278,7 @@ public class NoteFileStorage {
             for (Path path : stream) {
                 if (Files.isDirectory(path) && !path.getFileName().toString().startsWith(".")) {
                     Path noteFile = path.resolve(NOTE_FILE_NAME);
-                    if (Files.exists(noteFile)) {
+                    if (Files.exists(noteFile) || ShardedNoteStore.isSharded(path)) {
                         NoteDto dto = loadFromFile(path);
                         if (dto != null && id.equals(dto.id)) {
                             return dto;

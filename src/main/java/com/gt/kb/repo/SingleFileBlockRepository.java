@@ -8,6 +8,7 @@ import com.gt.kb.chunk.Chunker;
 import com.gt.kb.chunk.DefaultChunker;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.model.KnowledgeBlock;
+import com.gt.kb.shard.ShardedNoteStore;
 import com.gt.storage.NoteFileStorage;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -84,6 +85,30 @@ public class SingleFileBlockRepository implements BlockRepository, AutoCloseable
         return catalog.countByNote();
     }
 
+    /** 目录里记录的块哈希：保存路径据此判断哪些块内容变了，只为它们写 {@code upd}。 */
+    public Map<String, String> contentHashes(String noteKey) {
+        return catalog.contentHashes(noteKey);
+    }
+
+    /** 目录全量行，供健康报告做跨块检查。 */
+    public List<BlockCatalog.BlockRow> allCatalogRows() {
+        return catalog.allRows();
+    }
+
+    /** 记录被替换掉的旧块正文，供块属性面板回滚。 */
+    public void recordHistory(String noteKey, int noteVersion, List<KnowledgeBlock> blocks,
+                              long savedAt, int maxPerBlock) {
+        catalog.addHistory(noteKey, noteVersion, blocks, savedAt, maxPerBlock);
+    }
+
+    public List<BlockCatalog.HistoryRow> history(String blockId, int limit) {
+        return catalog.history(blockId, limit);
+    }
+
+    public Optional<BlockCatalog.HistoryRow> historyEntry(long historyId) {
+        return catalog.historyEntry(historyId);
+    }
+
     @Override
     public Optional<KnowledgeBlock> getBlock(String blockId) {
         String id = knowledgeId(blockId);
@@ -100,9 +125,17 @@ public class SingleFileBlockRepository implements BlockRepository, AutoCloseable
     @Override
     public Optional<BlockLocation> locate(String blockId) {
         return getBlock(blockId).flatMap(b -> {
+            Path folder = storage.findNoteFolderByKey(b.noteKey());
+            if (folder == null) {
+                return Optional.empty();
+            }
+            // 分片存储下块可能落在任一 00xx.md/年份分片里，行号仍按整篇正文口径，
+            // 编辑器跳转据此 +1（首行是 key/desc 命令行）即可对齐。
+            if (ShardedNoteStore.isSharded(folder)) {
+                return storage.getShardStore().locate(folder, b.id());
+            }
             Path file = storage.findNoteFileByKey(b.noteKey());
-            return file == null ? Optional.empty()
-                    : Optional.of(new BlockLocation(b.noteKey(), file, b.id(), b.startLine(), b.endLine()));
+            return Optional.of(new BlockLocation(b.noteKey(), file, b.id(), b.startLine(), b.endLine()));
         });
     }
 
@@ -115,10 +148,16 @@ public class SingleFileBlockRepository implements BlockRepository, AutoCloseable
 
     @Override
     public void saveNoteText(String noteKey, String text) {
-        Path file = storage.findNoteFileByKey(noteKey);
-        if (file == null) {
+        Path folder = storage.findNoteFolderByKey(noteKey);
+        if (folder == null) {
             throw new IllegalArgumentException("笔记不存在: " + noteKey);
         }
+        if (ShardedNoteStore.isSharded(folder)) {
+            storage.getShardStore().saveBody(folder, text);
+            refreshNote(noteKey);
+            return;
+        }
+        Path file = folder.resolve("note.md");
         try {
             String original = Files.readString(file, StandardCharsets.UTF_8);
             int offset = NoteFileStorage.bodyOffset(original);

@@ -7,6 +7,7 @@ import com.gt.kb.SnapshotExporter.Counts;
 import com.gt.kb.SnapshotExporter.ExportBlock;
 import com.gt.kb.SnapshotExporter.ExportNote;
 import com.gt.kb.SnapshotExporter.Result;
+import com.gt.storage.NoteFileStorage;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -103,7 +104,8 @@ class SnapshotExporterTest {
         assertEquals(1, r.counts().secretMarks());
         assertEquals(1, r.counts().exportedBlocks());
 
-        assertTrue(note.body().contains("10.0.0.1"), note.body());
+        assertTrue(note.body().contains("10.*.*.*"), note.body());
+        assertFalse(note.body().contains("10.0.0.1"), "内网地址该打码后再进快照: " + note.body());
         assertFalse(note.body().contains("10.0.0.7"), "废弃块借着全文回源混进了快照");
         assertFalse(note.body().contains("zkchk7719"), "敏感块借着全文回源混进了快照");
     }
@@ -122,6 +124,47 @@ class SnapshotExporterTest {
         assertTrue(r.notes().isEmpty(), r.toString());
         assertEquals(1, r.counts().skipNoBlocks());
         assertEquals(1, r.counts().dropRestrictedBlocks());
+    }
+
+    @Test
+    @DisplayName("high 块不进快照：它留在索引里给人搜，但快照是给 AI 的")
+    void highBlocksLeaveTheSnapshot() {
+        String body = """
+                # 部署地址
+                <!-- ku:aaaaeeee -->
+
+                网关监听在 10.0.0.1 的 8080 端口，改完配置要重启进程。
+
+                ## 值班账号
+                <!-- ku:bbbbffff sensitivity=high -->
+
+                值班口令 hunter7 只给值班人，别写进脚本注释里。
+                """;
+        Result r = SnapshotExporter.select(List.of(ai("mysql", "技术", "MySQL", body)));
+        ExportNote note = r.notes().get(0);
+
+        assertEquals(List.of("ku_aaaaeeee"), note.blocks().stream().map(ExportBlock::blockId).toList());
+        assertEquals(1, r.counts().dropHighBlocks());
+        assertEquals(1, r.counts().exportedBlocks());
+        assertFalse(note.body().contains("hunter7"), note.body());
+        assertTrue(note.body().contains("10.*.*.*"), note.body());
+    }
+
+    @Test
+    @DisplayName("一篇笔记只剩 high 块时整篇不进快照，计数落在 high 而不是敏感标记上")
+    void noteWithOnlyHighBlocksIsSkipped() {
+        String body = """
+                # 值班账号
+                <!-- ku:bbbbffff sensitivity=high -->
+
+                值班口令 hunter7 只给值班人，别写进脚本注释里。
+                """;
+        Result r = SnapshotExporter.select(List.of(ai("mysql", "技术", "MySQL", body)));
+
+        assertTrue(r.notes().isEmpty(), r.toString());
+        assertEquals(1, r.counts().skipNoBlocks());
+        assertEquals(1, r.counts().dropHighBlocks());
+        assertEquals(0, r.counts().secretMarks());
     }
 
     @Test
@@ -150,12 +193,14 @@ class SnapshotExporterTest {
         assertEquals("draft", first.get("status").getAsString());
         assertEquals("notes/mysql/note.md", first.get("source").getAsString());
         assertEquals("技术", first.get("domain").getAsString());
-        assertTrue(first.get("body").getAsString().contains("10.0.0.1"), first.toString());
+        assertTrue(first.get("body").getAsString().contains("10.*.*.*"), first.toString());
+        assertFalse(first.get("body").getAsString().contains("10.0.0.1"), first.toString());
 
         Path topic = out().resolve(SnapshotExporter.TOPIC_DIR).resolve("技术").resolve("MySQL.md");
         String md = Files.readString(topic, StandardCharsets.UTF_8);
         assertTrue(md.contains("note=mysql"), md);
-        assertTrue(md.contains("10.0.0.1"), md);
+        assertTrue(md.contains("10.*.*.*"), md);
+        assertFalse(md.contains("10.0.0.1"), md);
         assertFalse(md.contains("zkchk7719"), md);
         assertTrue(Files.isRegularFile(
                 out().resolve(SnapshotExporter.TOPIC_DIR).resolve("技术").resolve("Kafka.md")));
@@ -188,6 +233,25 @@ class SnapshotExporterTest {
         String name = SnapshotExporter.sanitize("../越界");
         assertFalse(name.contains("/") || name.contains("\\") || name.contains("."), name);
         assertFalse(Files.exists(tempDir.resolve("越界.md")));
+    }
+
+    @Test
+    @DisplayName("v2 分片笔记经 scanAllNotes 进快照，正文由分片拼接而来")
+    void shardedNoteIsExportedFromShardStore() throws IOException {
+        NoteFileStorage storage = new NoteFileStorage(tempDir.resolve("home").toString());
+        NoteDto note = ai("mysql", "技术", "MySQL", THREE_BLOCKS);
+        note.id = java.util.UUID.randomUUID().toString();
+        storage.getShardStore().save(note, storage.getNoteFolderPath(note));
+
+        List<NoteDto> scanned = storage.scanAllNotes();
+        assertEquals(1, scanned.size());
+        assertEquals(THREE_BLOCKS, scanned.get(0).bodyMd);
+
+        Result r = SnapshotExporter.select(scanned);
+        ExportNote exported = r.notes().get(0);
+        assertEquals(List.of("ku_aaaaeeee"), exported.blocks().stream().map(ExportBlock::blockId).toList());
+        assertTrue(exported.body().contains("10.*.*.*"));
+        assertFalse(exported.body().contains("zkchk7719"));
     }
 
     @Test

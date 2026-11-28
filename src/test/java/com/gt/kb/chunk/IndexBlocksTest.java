@@ -1,6 +1,7 @@
 package com.gt.kb.chunk;
 
 import com.gt.NoteDto;
+import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.text.IndexTextBuilder;
 import org.junit.jupiter.api.DisplayName;
@@ -32,6 +33,13 @@ class IndexBlocksTest {
         return n;
     }
 
+    /** 日志笔记整篇算一个知识块，块身份沿用正文第一条 ID 行，其余 ID 行留在行范围里。 */
+    private static NoteDto logNote(String key, String body) {
+        NoteDto n = note(key, body);
+        n.noteType = NoteDto.TYPE_LOG;
+        return n;
+    }
+
     @Test
     @DisplayName("首文档是笔记名文档，正文就是 key 本身")
     void noteDocComesFirst() {
@@ -56,6 +64,12 @@ class IndexBlocksTest {
 
         assertTrue(IndexBlocks.of(note("", NOTE)).isEmpty());
         assertTrue(IndexBlocks.of(null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("all 聚合已退役为派生视图，不再进索引")
+    void aggregateNoteIsNotIndexed() {
+        assertTrue(IndexBlocks.of(note("all", "# 所有命令列表\n\n- **mysql** — MySQL 运维\n")).isEmpty());
     }
 
     @Test
@@ -114,17 +128,17 @@ class IndexBlocksTest {
     }
 
     @Test
-    @DisplayName("短敏感块被并进邻居时，邻居一起退出索引，正文不漏一个字")
-    void mergedShortSecretBlockTakesHostWithIt() {
-        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
-                + "\n\n## 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
+    @DisplayName("日志整篇一个块盖住 secret ID 行时，整块退出索引，正文不漏一个字")
+    void wholeDocBlockCoveringSecretLeavesNoIndexDoc() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包，再核对依赖与端口。\n\n"
+                + "## 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
 
         // 基线：没标记时这段确实进了索引，说明下面那条断言不是空转
         String plain = body.replace(" sensitivity=secret", "");
-        assertTrue(IndexBlocks.of(note("mysql", plain)).stream()
+        assertTrue(IndexBlocks.of(logNote("mysql", plain)).stream()
                 .anyMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "未标记时该能索引到");
 
-        assertTrue(IndexBlocks.of(note("mysql", body)).stream()
+        assertTrue(IndexBlocks.of(logNote("mysql", body)).stream()
                 .noneMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "敏感段漏进索引了");
     }
 
@@ -176,24 +190,23 @@ class IndexBlocksTest {
         assertTrue(blocks.stream().anyMatch(b -> "ku_cccc4444".equals(b.id())), blocks.toString());
     }
 
-    /** 没有标题、又短于阈值的块会被并进上一块，状态得靠行号区间跟着宿主一起走。 */
+    /** 日志整篇一个块，块身份只沿用第一条 ID 行，状态得靠行号区间跟着整块走。 */
     @Test
-    @DisplayName("短废弃块被并进邻居时，邻居一起按废弃处理")
-    void mergedShortDeprecatedBlockTakesHostWithIt() {
-        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
-                + "\n\n<!-- ku:cccc4444 status=deprecated -->\n已经下线的地址是 10.0.0.7。\n";
+    @DisplayName("整篇块盖住废弃 ID 行时，整块一起按废弃处理")
+    void wholeDocBlockInheritsDeprecatedIdLine() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包，再核对依赖与端口。\n\n"
+                + "<!-- ku:cccc4444 status=deprecated -->\n已经下线的地址是 10.0.0.7。\n";
 
-        List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql", body));
-        assertTrue(blocks.stream().noneMatch(b -> "ku_cccc4444".equals(b.id())),
-                "短块本该被并进邻居: " + blocks);
+        List<KnowledgeBlock> blocks = IndexBlocks.of(logNote("mysql", body));
         List<KnowledgeBlock> hosts = blocks.stream()
                 .filter(b -> b.body().contains("10.0.0.7")).toList();
-        assertFalse(hosts.isEmpty(), "基线：这段确实被并进了别的块");
-        assertTrue(hosts.stream().allMatch(b -> "deprecated".equals(b.meta().status())),
-                "被吞掉的废弃块没有连带宿主: " + hosts);
+        assertEquals(1, hosts.size(), "日志整篇只该有一个知识块: " + blocks);
+        assertEquals("ku_aaaa2222", hosts.get(0).id(), "整篇块沿用第一条 ID 行");
+        assertEquals("deprecated", hosts.get(0).meta().status(),
+                "被盖住的废弃 ID 行没有连带整块: " + hosts);
 
-        // 同一份正文、同一套切分，只去掉状态标记，宿主就该是 draft
-        List<KnowledgeBlock> plain = IndexBlocks.of(note("mysql",
+        // 同一份正文、同一套切分，只去掉状态标记，整块就该是 draft
+        List<KnowledgeBlock> plain = IndexBlocks.of(logNote("mysql",
                 body.replace(" status=deprecated", "")));
         assertTrue(plain.stream().filter(b -> b.body().contains("10.0.0.7"))
                 .allMatch(b -> "draft".equals(b.meta().status())), plain.toString());
@@ -300,18 +313,18 @@ class IndexBlocksTest {
     }
 
     @Test
-    @DisplayName("短敏感块被并进邻居时：索引侧宿主整块退出，直取侧宿主正文本就不含那一段")
-    void mergedShortSecretBlockNeverLeaksThroughEitherPath() {
+    @DisplayName("敏感块两条路都不漏：直取侧邻居正文不含它，索引侧它自己不产出文档")
+    void secretBlockNeverLeaksThroughEitherPath() {
         String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖与端口。".repeat(30)
                 + "\n\n## 账号\n<!-- ku:bbbb3333 sensitivity=secret -->\n\n口令是 hunter7。\n";
         List<KnowledgeBlock> blocks = knowledge(body);
         KnowledgeBlock host = byId(blocks, "ku_aaaa2222");
 
-        // 块目录存的是未归并的知识块，宿主正文不含被吞掉的敏感段，所以它自己仍可见
+        // 块目录存的是未归并的知识块，邻居正文到敏感块 ID 行为止，所以它自己仍可见
         assertTrue(IndexBlocks.visibleToAi(host, body));
         assertFalse(host.body().contains("hunter7"), host.body());
         assertFalse(IndexBlocks.visibleToAi(byId(blocks, "ku_bbbb3333"), body));
-        // 索引侧归并后的宿主文档整块退出：两条路都不会把敏感段交出去
+        // 索引侧敏感块整块退出：两条路都不会把敏感段交出去
         assertTrue(IndexBlocks.of(note("mysql", body)).stream()
                 .noneMatch(b -> IndexTextBuilder.build(b).contains("hunter7")), "敏感段漏进索引了");
     }
@@ -337,5 +350,75 @@ class IndexBlocksTest {
         assertTrue(IndexBlocks.visibleToAi(draft, null));
         String verified = body.replace("<!-- ku:aaaa2222 -->", "<!-- ku:aaaa2222 status=verified -->");
         assertTrue(IndexBlocks.visibleToAi(byId(knowledge(verified), "ku_aaaa2222"), verified));
+    }
+
+    // ==================== 分级敏感度：high 挡 AI，不挡人 ====================
+
+    private static final String HIGH_BODY = "# 部署\n<!-- ku:aaaa2222 -->\n\n"
+            + "先装包，再核对依赖与端口，最后确认服务能起来。\n"
+            + "\n# 账号\n<!-- ku:bbbb3333 sensitivity=high -->\n\n口令是 hunter7，只给值班人。\n";
+
+    @Test
+    @DisplayName("high 块仍进索引（人档位搜得到），但索引文档带上 high 供查询期排除")
+    void highBlocksStayIndexedButCarryTheLevel() {
+        List<KnowledgeBlock> indexed = IndexBlocks.of(note("mysql", HIGH_BODY)).stream()
+                .filter(b -> !IndexBlocks.isNoteDoc(b)).toList();
+
+        assertTrue(indexed.stream().anyMatch(b -> b.id().startsWith("ku_bbbb3333")),
+                "high 不该像 secret 那样整块退出索引: " + indexed);
+        for (KnowledgeBlock b : indexed) {
+            if (b.parentBlockId().equals("ku_bbbb3333")) {
+                assertEquals(BlockMeta.SENS_HIGH, b.meta().sensitivity(), b.id());
+            } else {
+                assertEquals(BlockMeta.SENS_NONE, b.meta().sensitivity(), b.id());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("high 块猜对 ID 也取不到，同篇干净块不受牵连")
+    void highBlocksAreNotVisibleToAi() {
+        List<KnowledgeBlock> blocks = knowledge(HIGH_BODY);
+
+        assertFalse(IndexBlocks.visibleToAi(byId(blocks, "ku_bbbb3333"), HIGH_BODY));
+        assertTrue(IndexBlocks.visibleToAi(byId(blocks, "ku_aaaa2222"), HIGH_BODY));
+        // 基线：摘掉标记后它可见，说明上面的断言不是空转
+        String plain = HIGH_BODY.replace(" sensitivity=high", "");
+        assertTrue(IndexBlocks.visibleToAi(byId(knowledge(plain), "ku_bbbb3333"), plain));
+    }
+
+    @Test
+    @DisplayName("命中笔记名文档回源全文时，high 段与 secret 段一样被剔掉")
+    void bodyForAiStripsHighRanges() {
+        String stripped = IndexBlocks.bodyForAi(HIGH_BODY, knowledge(HIGH_BODY));
+
+        assertFalse(stripped.contains("hunter7"), stripped);
+        assertFalse(stripped.contains("sensitivity=high"), stripped);
+        assertTrue(stripped.contains("先装包"), "干净段不该被牵连: " + stripped);
+    }
+
+    @Test
+    @DisplayName("整篇块盖住 high ID 行时，索引侧整块判 high，不会凭第一条 ID 行漏出去")
+    void wholeDocBlockInheritsHighIdLine() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n先装包，再核对依赖与端口。\n\n"
+                + "<!-- ku:bbbb3333 sensitivity=high -->\n口令是 hunter7。\n";
+
+        List<KnowledgeBlock> indexed = IndexBlocks.of(logNote("mysql", body)).stream()
+                .filter(b -> !IndexBlocks.isNoteDoc(b)).toList();
+        assertEquals(1, indexed.size(), indexed.toString());
+        assertEquals("ku_aaaa2222", indexed.get(0).id(), "整篇块沿用第一条 ID 行");
+        assertEquals(BlockMeta.SENS_HIGH, indexed.get(0).meta().sensitivity(),
+                "整块没被标 high，等于给合并开了一条漏明文的口子: " + indexed);
+        assertFalse(IndexBlocks.bodyForAi(body, knowledge(body)).contains("hunter7"));
+    }
+
+    @Test
+    @DisplayName("medium 不影响可见性：它靠出口打码，不靠排除")
+    void mediumStaysVisible() {
+        String body = "# 拓扑\n<!-- ku:aaaa2222 sensitivity=medium -->\n\n主库 192.168.1.10，从库另算。\n";
+
+        assertTrue(IndexBlocks.visibleToAi(byId(knowledge(body), "ku_aaaa2222"), body));
+        assertEquals(BlockMeta.SENS_MEDIUM,
+                byId(knowledge(body), "ku_aaaa2222").meta().sensitivity());
     }
 }

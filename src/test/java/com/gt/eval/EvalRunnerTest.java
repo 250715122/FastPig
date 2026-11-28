@@ -113,4 +113,38 @@ public class EvalRunnerTest {
         }
         return null;
     }
+
+    @Test
+    public void openAiVisibilityOnlyTouchesHumanFrontMatter() throws Exception {
+        Path notes = repo.resolve("notes");
+        Path human = frontMatterNote(notes, "human-note", "visibility: \"human\"",
+                "正文里提到\nvisibility: \"human\"\n也不能被改。");
+        Path ai = frontMatterNote(notes, "ai-note", "visibility: \"ai\"", "正文。");
+        Path bare = frontMatterNote(notes, "bare-note", null, "正文。");
+
+        assertEquals(1, EvalRunner.openAiVisibility(notes));
+
+        String humanText = Files.readString(human, StandardCharsets.UTF_8);
+        assertTrue(humanText.contains("visibility: \"ai\""), humanText);
+        assertTrue(humanText.contains("正文里提到\nvisibility: \"human\"\n也不能被改。"), humanText);
+        assertEquals(frontMatterNoteContent("ai-note", "visibility: \"ai\"", "正文。"),
+                Files.readString(ai, StandardCharsets.UTF_8));
+        assertEquals(frontMatterNoteContent("bare-note", null, "正文。"),
+                Files.readString(bare, StandardCharsets.UTF_8));
+        // 幂等：第二次没有可改的
+        assertEquals(0, EvalRunner.openAiVisibility(notes));
+    }
+
+    private Path frontMatterNote(Path dir, String key, String visibility, String body) throws Exception {
+        Path f = dir.resolve(key).resolve("note.md");
+        Files.createDirectories(f.getParent());
+        Files.writeString(f, frontMatterNoteContent(key, visibility, body), StandardCharsets.UTF_8);
+        return f;
+    }
+
+    private static String frontMatterNoteContent(String key, String visibility, String body) {
+        return "---\nkey: \"" + key + "\"\n"
+                + (visibility == null ? "" : visibility + "\n")
+                + "---\n# 标题\n\n" + body + "\n";
+    }
 }

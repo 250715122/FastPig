@@ -37,11 +37,18 @@ public final class BlockStatus {
         return BlockIdLines.patch(bodyMd, blockId, line -> BlockIdCodec.withStatus(line, status));
     }
 
+    /** 某个块 ID 行上的状态；没有 ID 行或没写属性时按 draft 处理。 */
+    public static String statusOf(String bodyMd, String blockId) {
+        return BlockIdLines.find(bodyMd, blockId)
+                .map(line -> BlockMeta.normalizeStatus(BlockIdCodec.statusOf(line)))
+                .orElse(BlockMeta.STATUS_DRAFT);
+    }
+
     /**
      * 正文里所有「不给 AI 看」的状态标记（deprecated 与 archived），按限制强度从强到弱排。
      *
-     * 这里给的是行号而不是块 ID，原因同 {@link BlockSensitivity#secretIdLines}：短块会被
-     * 并进前一块（{@code DefaultChunker.mergeShort}），那时块 ID 已经不代表这段内容，行号仍然代表。
+     * 这里给的是行号而不是块 ID，原因同 {@link BlockSensitivity#secretIdLines}：日志整篇一个块时，
+     * 块身份只沿用第一条 ID 行，其余 ID 行留在文件里仍各自代表一段内容，行号仍然代表。
      */
     public static List<Mark> restrictedMarks(String bodyMd) {
         List<Mark> out = new ArrayList<>();

@@ -1,6 +1,7 @@
 package com.gt.kb.chunk;
 
 import com.gt.NoteDto;
+import com.gt.kb.KbDirectory;
 import com.gt.kb.id.BlockSensitivity;
 import com.gt.kb.id.BlockStatus;
 import com.gt.kb.model.BlockMeta;
@@ -29,10 +30,15 @@ public final class IndexBlocks {
     private IndexBlocks() {
     }
 
-    /** 私密笔记和已删除笔记返回空列表，调用方据此把旧索引整体删掉。 */
+    /**
+     * 私密、已删除、无 key 的笔记返回空列表，调用方据此把旧索引整体删掉。
+     * all 聚合已退役（目录由 {@link KbDirectory} 现算），也一并排除：云端可能还留着旧副本，
+     * 但它不再是知识，不该出现在任何检索结果里。
+     */
     public static List<KnowledgeBlock> of(NoteDto note) {
         List<KnowledgeBlock> out = new ArrayList<>();
-        if (note == null || note.key == null || note.key.isEmpty() || note.deleted || note.encrypted) {
+        if (note == null || note.key == null || note.key.isEmpty() || note.deleted || note.encrypted
+                || KbDirectory.AGGREGATE_KEY.equals(note.key)) {
             return out;
         }
         out.add(new KnowledgeBlock(note.key + NOTE_SUFFIX, note.key, note.key, 0,
@@ -40,6 +46,8 @@ public final class IndexBlocks {
 
         // 标了敏感的块一个索引文档都不留；它的二次切分段（父ID#pN）也算在父块头上。
         Map<String, Integer> secret = BlockSensitivity.secretIdLines(note.bodyMd);
+        // high 只挡 AI 出口，人档位照常搜得到，所以照样进索引，靠查询期的档位过滤排除。
+        Map<String, Integer> high = BlockSensitivity.highIdLines(note.bodyMd);
         List<BlockStatus.Mark> restricted = BlockStatus.restrictedMarks(note.bodyMd);
         String desc = descOf(note);
         ChunkProfile profile = ChunkProfile.forNote(note.noteType, note.layer);
@@ -53,7 +61,7 @@ public final class IndexBlocks {
                 continue;
             }
             KnowledgeBlock doc = alignToParent(block, parents);
-            doc = withStatus(doc, effectiveStatus(doc, restricted));
+            doc = withMeta(doc, effectiveStatus(doc, restricted), effectiveSensitivity(doc, high));
             if (!IndexTextBuilder.build(doc).isEmpty()) {
                 out.add(doc);
             }
@@ -65,9 +73,9 @@ public final class IndexBlocks {
      * 这个块最终对外呈现的治理状态：先用它自己 ID 行上的值，再看它的行范围里有没有盖住
      * 别人标了受限的 ID 行。
      *
-     * 后半个条件不是多余的——短块会被并进前一块（{@code DefaultChunker.mergeShort}），
-     * 那时被吞掉的块只剩 ID 行留在宿主块范围里，宿主块自己的 meta 却没有那个状态。
-     * 方向与敏感标记一致：宁可少给 AI 一块，不能把标了「已废弃」的内容当成有效知识喂出去。
+     * 后半个条件不是多余的——日志整篇一个块（{@code ChunkProfile.wholeDoc}）时，块范围会把
+     * 正文里所有 ID 行都盖住，其中一条标了受限，整块都不能给 AI。方向与敏感标记一致：
+     * 宁可少给 AI 一块，不能把标了「已废弃」的内容当成有效知识喂出去。
      *
      * 笔记名文档代表整篇笔记，不认领任何一个块的状态，否则第一行恰好是个 ID 就会把它整个筛掉。
      */
@@ -85,15 +93,34 @@ public final class IndexBlocks {
         return own;
     }
 
-    private static KnowledgeBlock withStatus(KnowledgeBlock block, String status) {
+    /**
+     * 这个索引文档最终对外呈现的分级敏感度：自己 ID 行上的值，与行范围里盖住的别人的 high 标记取更强。
+     *
+     * 与 {@link #effectiveStatus} 同一个理由——日志整篇一个块时，块范围盖住了正文里所有 ID 行，
+     * 其中一条标了 high，整块都该按 high 处理。宁可把整块判成 high，
+     * 不能借着合并把一段标了「不给 AI」的明文放出去。
+     *
+     * 笔记名文档不认领任何块的标记，否则第一行恰好是个 high 就会把整篇的笔记级召回筛掉；
+     * 它命中后回源走 {@link #bodyForAi}，那一层会把 high 段剔掉。
+     */
+    private static String effectiveSensitivity(KnowledgeBlock doc, Map<String, Integer> high) {
+        String own = doc.meta().sensitivity();
+        if (isNoteDoc(doc) || high.isEmpty()) {
+            return own;
+        }
+        return BlockSensitivity.excludes(high, doc.id(), doc.startLine(), doc.endLine())
+                ? BlockMeta.SENS_HIGH : own;
+    }
+
+    private static KnowledgeBlock withMeta(KnowledgeBlock block, String status, String sensitivity) {
         BlockMeta meta = block.meta();
-        if (meta.status().equals(status)) {
+        if (meta.status().equals(status) && meta.sensitivity().equals(sensitivity)) {
             return block;
         }
         return new KnowledgeBlock(block.id(), block.noteKey(), block.title(), block.level(), block.path(),
                 block.body(), block.startLine(), block.endLine(), null,
                 new BlockMeta(meta.type(), status, meta.supersededBy(), meta.scope(),
-                        meta.sources(), meta.updatedAt()));
+                        meta.sources(), meta.updatedAt(), sensitivity));
     }
 
     /**
@@ -101,15 +128,18 @@ public final class IndexBlocks {
      *
      * 笔记名文档代表整篇笔记，命中它就等于把全文交给模型；「敏感块不进索引」拦不住这条路，
      * 只能在取正文这一层再剔一次。状态同理：标了 deprecated/archived 的块不进 AI，
-     * 也不能借着全文回源这条路混进去。排除判定与 {@link #of} 共用
-     * {@link #effectiveStatus} 和 {@link BlockSensitivity#excludes}，两边不会给出不同答案。
-     * 逐行剔除后按 LF 拼接，行号会前移——这份文本只交给模型，不回写文件。
+     * 也不能借着全文回源这条路混进去。{@code sensitivity=high} 与 secret 一样整段剔掉，
+     * 区别只在 high 仍留在索引里给人档位搜。排除判定与 {@link #of} 共用
+     * {@link #effectiveStatus}、{@link #effectiveSensitivity} 和 {@link BlockSensitivity#excludes}，
+     * 两边不会给出不同答案。逐行剔除后按 LF 拼接，行号会前移——这份文本只交给模型，不回写文件。
      */
     public static String bodyForAi(String bodyMd, List<KnowledgeBlock> knowledgeBlocks) {
         Map<String, Integer> secret = BlockSensitivity.secretIdLines(bodyMd);
+        Map<String, Integer> high = BlockSensitivity.highIdLines(bodyMd);
         List<BlockStatus.Mark> restricted = BlockStatus.restrictedMarks(bodyMd);
-        boolean hidesAny = !secret.isEmpty() || !restricted.isEmpty()
-                || knowledgeBlocks.stream().anyMatch(b -> BlockStatus.isRestricted(b.meta().status()));
+        boolean hidesAny = !secret.isEmpty() || !high.isEmpty() || !restricted.isEmpty()
+                || knowledgeBlocks.stream().anyMatch(b -> BlockStatus.isRestricted(b.meta().status())
+                        || BlockMeta.SENS_HIGH.equals(b.meta().sensitivity()));
         if (!hidesAny) {
             return bodyMd;
         }
@@ -117,6 +147,7 @@ public final class IndexBlocks {
         boolean[] drop = new boolean[lines.length];
         for (KnowledgeBlock block : knowledgeBlocks) {
             if (!BlockSensitivity.excludes(secret, block.id(), block.startLine(), block.endLine())
+                    && !BlockSensitivity.excludes(high, block.id(), block.startLine(), block.endLine())
                     && !BlockStatus.isRestricted(effectiveStatus(block, restricted))) {
                 continue;
             }
@@ -126,6 +157,11 @@ public final class IndexBlocks {
         }
         // 块范围没盖住的 ID 行（手写在标题之外的）至少把这一行自己剔掉，别留一个「标了却没生效」
         for (Integer line : secret.values()) {
+            if (line >= 1 && line <= lines.length) {
+                drop[line - 1] = true;
+            }
+        }
+        for (Integer line : high.values()) {
             if (line >= 1 && line <= lines.length) {
                 drop[line - 1] = true;
             }
@@ -177,6 +213,8 @@ public final class IndexBlocks {
         }
         String body = bodyMd == null ? "" : bodyMd;
         if (BlockSensitivity.excludes(BlockSensitivity.secretIdLines(body), block.id(),
+                block.startLine(), block.endLine())
+                || BlockSensitivity.excludes(BlockSensitivity.highIdLines(body), block.id(),
                 block.startLine(), block.endLine())) {
             return false;
         }

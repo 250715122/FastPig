@@ -1,9 +1,12 @@
 package com.gt.kb.id;
 
+import com.gt.kb.model.BlockMeta;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 块级敏感标记：{@code <!-- ku:7f3ka2mb sensitivity=secret -->}。
@@ -24,15 +27,29 @@ public final class BlockSensitivity {
      * 正文里所有标了敏感的 ID 行：块 ID（模型形态）→ ID 行所在行号（1 基）。
      *
      * 行号与 {@code KnowledgeBlock.startLine()} 同一口径，都是正文内的行，不含 front matter。
-     * 只认 ID 行本身的位置，是因为短块会被并进前一块（{@code DefaultChunker.mergeShort}），
-     * 那时块 ID 已经不代表这段内容，行号仍然代表。
+     * 日志整篇一个块（{@code ChunkProfile.wholeDoc}）时，块身份只沿用第一条 ID 行，
+     * 其余 ID 行留在文件里仍各自代表一段内容，所以名单得按行号记，不能只记块 ID。
      */
     public static Map<String, Integer> secretIdLines(String bodyMd) {
+        return idLines(bodyMd, BlockIdCodec::isSecret);
+    }
+
+    /**
+     * 正文里所有标了 {@code sensitivity=high} 的 ID 行：块 ID → 行号（1 基）。
+     *
+     * 与 secret 不同，high 只挡 AI 出口，人档位照常搜得到，所以它不进
+     * {@link #secretIdLines} 那份「三路都不索引」的名单。
+     */
+    public static Map<String, Integer> highIdLines(String bodyMd) {
+        return idLines(bodyMd, line -> BlockMeta.SENS_HIGH.equals(BlockIdCodec.sensitivityOf(line)));
+    }
+
+    private static Map<String, Integer> idLines(String bodyMd, Predicate<BlockIdCodec.IdLine> test) {
         Map<String, Integer> out = new LinkedHashMap<>();
         String[] lines = BlockIdLines.split(bodyMd);
         for (int i = 0; i < lines.length; i++) {
             Optional<BlockIdCodec.IdLine> id = BlockIdCodec.parse(lines[i]);
-            if (id.isPresent() && BlockIdCodec.isSecret(id.get())) {
+            if (id.isPresent() && test.test(id.get())) {
                 out.put(id.get().id(), i + 1);
             }
         }
@@ -63,6 +80,18 @@ public final class BlockSensitivity {
         return BlockIdLines.patch(bodyMd, blockId, line -> BlockIdCodec.withSecret(line, secret));
     }
 
+    /** 给某个块的 ID 行写分级敏感度（none/medium/high）；已标 secret 的行更强，不被覆盖。 */
+    public static String applyLevel(String bodyMd, String blockId, String level) {
+        return BlockIdLines.patch(bodyMd, blockId, line -> BlockIdCodec.withSensitivity(line, level));
+    }
+
+    /** 某个块 ID 行上写的敏感度；没有 ID 行或没写就是 none。 */
+    public static String levelOf(String bodyMd, String blockId) {
+        return BlockIdLines.find(bodyMd, blockId)
+                .map(BlockIdCodec::sensitivityOf)
+                .orElse(BlockMeta.SENS_NONE);
+    }
+
     /** 索引子块 ID 归回所属知识块；不含 {@code #} 时就是自身。 */
     public static String knowledgeId(String blockId) {
         return BlockIdLines.knowledgeId(blockId);
@@ -71,8 +100,8 @@ public final class BlockSensitivity {
     /**
      * 一段内容该不该被排除在索引之外：它自己就是敏感块，或它的行范围盖住了某个敏感 ID 行。
      *
-     * 后半个条件不是多余的——短块会被并进前一块（{@code DefaultChunker.mergeShort}），
-     * 那时块 ID 已经不代表这段内容，ID 行的位置仍然代表。宁可少索引一块，不能多漏一段明文。
+     * 后半个条件不是多余的——日志整篇一个块（{@code ChunkProfile.wholeDoc}）时，块范围会把
+     * 正文里所有 ID 行都盖住，其中一条标了敏感，整块都不能进索引。宁可少索引一块，不能多漏一段明文。
      */
     public static boolean excludes(Map<String, Integer> secret, String blockId, int startLine, int endLine) {
         if (secret.containsKey(knowledgeId(blockId))) {

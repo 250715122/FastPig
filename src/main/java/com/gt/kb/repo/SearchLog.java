@@ -12,8 +12,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -50,6 +52,10 @@ public final class SearchLog implements AutoCloseable {
     /** 一条 AI 反馈的读回视图。 */
     public record Feedback(long ts, String blockId, String noteKey, String verdict,
                            String comment, String actor) {
+    }
+
+    /** 一次「检索结果被点开」的记录；策展优先级（热门但未验证）据此统计。 */
+    public record Pick(long ts, String blockId, String noteKey, String query, String tier, String actor) {
     }
 
     private final String dbPath;
@@ -93,6 +99,16 @@ public final class SearchLog implements AutoCloseable {
                     ")");
             st.execute("CREATE INDEX IF NOT EXISTS idx_kb_block_feedback_ts ON kb_block_feedback(ts)");
             st.execute("CREATE INDEX IF NOT EXISTS idx_kb_block_feedback_block ON kb_block_feedback(block_id)");
+            st.execute("CREATE TABLE IF NOT EXISTS kb_search_pick (\n" +
+                    "ts INTEGER,\n" +
+                    "block_id TEXT,\n" +
+                    "note_key TEXT,\n" +
+                    "query TEXT,\n" +
+                    "tier TEXT,\n" +
+                    "actor TEXT\n" +
+                    ")");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_pick_ts ON kb_search_pick(ts)");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_kb_search_pick_block ON kb_search_pick(block_id, ts)");
         } catch (SQLException e) {
             broken = true;
             close();
@@ -199,6 +215,80 @@ public final class SearchLog implements AutoCloseable {
                 logger.warn("[SearchLog] 写入块反馈失败: {}", e.getMessage());
             }
         }
+    }
+
+    /**
+     * 记一次「检索结果被点开」。
+     *
+     * block_id 为空表示点开的是整篇笔记（note 级命中），这类记录不参与「热门但未验证」。
+     * 与反馈一样长期保留：它说明的是「这个块确实被人用上了」，是策展依据而不是调试日志。
+     */
+    public void writePick(String blockId, String noteKey, String query, String tier, String actor) {
+        if (broken || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_SEARCHLOG_ENABLED)) {
+            return;
+        }
+        String sql = "INSERT INTO kb_search_pick(ts, block_id, note_key, query, tier, actor)"
+                + " VALUES(?,?,?,?,?,?)";
+        synchronized (this) {
+            try (PreparedStatement ps = connection().prepareStatement(sql)) {
+                ps.setLong(1, System.currentTimeMillis());
+                ps.setString(2, clip(blockId));
+                ps.setString(3, clip(noteKey));
+                ps.setString(4, clip(query));
+                ps.setString(5, clip(tier));
+                ps.setString(6, clip(actor == null || actor.isBlank() ? ACTOR_HUMAN : actor));
+                ps.executeUpdate();
+            } catch (SQLException e) {
+                logger.warn("[SearchLog] 写入点选记录失败: {}", e.getMessage());
+            }
+        }
+    }
+
+    /** 最近若干条点选，新的在前。 */
+    public synchronized List<Pick> recentPicks(int limit) {
+        if (broken) {
+            return List.of();
+        }
+        List<Pick> out = new ArrayList<>();
+        String sql = "SELECT ts, block_id, note_key, query, tier, actor FROM kb_search_pick"
+                + " ORDER BY ts DESC, rowid DESC LIMIT ?";
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            ps.setInt(1, Math.max(0, limit));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new Pick(rs.getLong(1), rs.getString(2), rs.getString(3),
+                            rs.getString(4), rs.getString(5), rs.getString(6)));
+                }
+            }
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 读取点选记录失败: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 自 {@code sinceMs} 起每个块被点开的次数。健康报告的「热门但未验证」用它。
+     *
+     * 只统计有块 ID 的记录；跨库（catalog 在 fastpig.db）由调用方合并。
+     */
+    public synchronized Map<String, Integer> pickCountsSince(long sinceMs) {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        if (broken) {
+            return out;
+        }
+        String sql = "SELECT block_id, COUNT(*) FROM kb_search_pick"
+                + " WHERE ts >= ? AND block_id <> '' GROUP BY block_id ORDER BY COUNT(*) DESC";
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            ps.setLong(1, Math.max(0, sinceMs));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.put(rs.getString(1), rs.getInt(2));
+                }
+            }
+        } catch (SQLException e) {
+            logger.warn("[SearchLog] 统计点选失败: {}", e.getMessage());
+        }
+        return out;
     }
 
     /** 最近若干条，新的在前。 */

@@ -6,10 +6,20 @@ import com.gt.NoteRepository;
 import com.gt.config.ConfigKeys;
 import com.gt.crypto.NoteEncryptionService;
 import com.gt.kb.chunk.ChunkProfile;
+import com.gt.kb.chunk.DefaultChunker;
+import com.gt.kb.govern.SensitiveRules;
+import com.gt.kb.govern.SensitiveScanner;
+import com.gt.kb.id.BlockAttributes;
 import com.gt.kb.id.BlockIdAssigner;
+import com.gt.kb.id.BlockIdCodec;
+import com.gt.kb.id.BlockSensitivity;
+import com.gt.kb.id.BlockStatus;
+import com.gt.kb.id.BlockUpdatedAt;
+import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockCatalog;
 import com.gt.kb.repo.BlockRepository;
 import com.gt.kb.repo.SingleFileBlockRepository;
+import com.gt.kb.text.BlockSpanEditor;
 import com.gt.storage.NoteFileStorage;
 import com.gt.vector.VectorSearchManager;
 import org.apache.logging.log4j.LogManager;
@@ -20,9 +30,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -57,8 +70,8 @@ public class NoteService implements AutoCloseable {
         return instance;
     }
 
-    /** 块仓库，供 AI 档位检索回源取完整块正文。 */
-    public BlockRepository blockRepository() {
+    /** 块仓库，供 AI 档位检索回源取完整块正文；健康报告也经由它读目录全量行。 */
+    public SingleFileBlockRepository blockRepository() {
         return blockRepository;
     }
 
@@ -81,11 +94,24 @@ public class NoteService implements AutoCloseable {
             throw new IllegalArgumentException("笔记或笔记ID不能为空");
         }
 
+        // 旧正文必须在任何补全之前取：补 ID / 敏感标记 / upd 都会改这份文件，
+        // 历史要留的是用户上次看到的版本，不是被治理标记处理过的中间态
+        String previousBody = previousBodyOf(note);
+
         // 自动递增版本号
         autoIncrementVersion(note);
 
         // 补 ID 必须在算哈希之前：哈希要对应真正落盘的正文
         BlockIdAssigner.Result ids = assignBlockIds(note);
+
+        // 敏感标记跟着补 ID 走：ID 行是标记的唯一载体，先有行才写得上去
+        markSensitive(note);
+
+        // 更新日期放在敏感标记之后：两者都只改 ID 行，互不覆盖
+        maintainBlockUpdatedAt(note);
+
+        // 内容真的变了才留旧版本；只改治理属性（状态/敏感/upd）不算一次内容变化
+        recordBlockHistory(note, previousBody);
 
         // 内容哈希按明文计算：密文每次保存都换新 IV，用密文算哈希会让同步永远认为有变更
         note.contentHash = computeHash(note.bodyMd);
@@ -210,6 +236,244 @@ public class NoteService implements AutoCloseable {
     }
 
     /**
+     * 落盘前把扫描出的敏感级别补到块 ID 行上：high 退出 AI 档位，medium 在 AI 出口打码。
+     *
+     * 只升级不降级——人工标的 high 不会被一次「这回没扫到」的自动扫描撤掉，
+     * 规则文件改了也不该顺手把旧标记抹平。与补 ID 同一性质：派生治理信息，
+     * 失败或自检不通过都按原文保存，绝不能因此丢掉用户正文。
+     */
+    private void markSensitive(NoteDto note) {
+        if (note.encrypted || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_SENSITIVE_SCAN_ON_SAVE)) {
+            return;
+        }
+        String body = note.bodyMd;
+        try {
+            String next = body;
+            int marked = 0;
+            for (SensitiveScanner.Finding f : SensitiveScanner.scan(note.key, note.desc, body,
+                    ChunkProfile.forNote(note.noteType, note.layer), SensitiveRules.ambient())) {
+                if (!f.changed()) {
+                    continue;
+                }
+                String patched = BlockSensitivity.applyLevel(next, f.blockId(), f.effective());
+                if (!patched.equals(next)) {
+                    next = patched;
+                    marked++;
+                }
+            }
+            if (next.equals(body)) {
+                return;
+            }
+            if (!BlockIdAssigner.preservesText(body, next)) {
+                logger.error("[NoteService] 补敏感标记会改动正文，已放弃: {}", note.key);
+                return;
+            }
+            note.bodyMd = next;
+            logger.info("[NoteService] 已补敏感标记: {} {} 块", note.key, marked);
+        } catch (RuntimeException e) {
+            logger.warn("[NoteService] 敏感扫描失败，按原文保存: {} - {}", note.key, e.getMessage());
+        }
+    }
+
+    /**
+     * 落盘前给内容变化的块写 {@code upd=当天}。
+     *
+     * 「变化」的判据是块目录里的旧 contentHash：块哈希只覆盖面包屑/标题/正文，
+     * ID 行上的属性不参与，所以写 upd 本身不会把块判成又变了一次。
+     * 新块不写（没有「变更」可言，目录会记下首次见到它的时间），
+     * 目录还没建过时整篇跳过。与补 ID、补敏感标记同一性质：失败按原文保存。
+     */
+    private void maintainBlockUpdatedAt(NoteDto note) {
+        if (note.encrypted || !AppConfig.getInstance().getBoolean(ConfigKeys.KB_BLOCK_AUTO_UPD)) {
+            return;
+        }
+        String body = note.bodyMd;
+        try {
+            Map<String, String> before = blockRepository.contentHashes(note.key);
+            if (before.isEmpty()) {
+                return;
+            }
+            Set<String> changed = new HashSet<>();
+            for (KnowledgeBlock block : new DefaultChunker().chunk(note.key, note.desc, body,
+                    ChunkProfile.forNote(note.noteType, note.layer))) {
+                if (!BlockIdCodec.isValidId(block.id())) {
+                    continue;
+                }
+                String old = before.get(block.id());
+                if (old != null && !old.equals(block.contentHash())) {
+                    changed.add(block.id());
+                }
+            }
+            if (changed.isEmpty()) {
+                return;
+            }
+            String next = BlockUpdatedAt.apply(body, changed, System.currentTimeMillis());
+            if (next.equals(body)) {
+                return;
+            }
+            if (!BlockIdAssigner.preservesText(body, next)) {
+                logger.error("[NoteService] 补块更新日期会改动正文，已放弃: {}", note.key);
+                return;
+            }
+            note.bodyMd = next;
+            logger.info("[NoteService] 已更新块更新日期: {} {} 块", note.key, changed.size());
+        } catch (RuntimeException e) {
+            logger.warn("[NoteService] 维护块更新日期失败，按原文保存: {} - {}", note.key, e.getMessage());
+        }
+    }
+
+    /** 上次落盘的正文；新笔记或读不到时为 null。只用于块历史，读失败不该影响保存。 */
+    private String previousBodyOf(NoteDto note) {
+        if (note.encrypted) {
+            return null;
+        }
+        try {
+            NoteDto old = loadByKey(note.key);
+            return old == null || old.encrypted || old.bodyMd == null ? null : old.bodyMd;
+        } catch (RuntimeException e) {
+            logger.warn("[NoteService] 读旧正文失败，本次不留块历史: {} - {}", note.key, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 给内容变了的块留一份旧正文快照，供属性面板回滚。
+     *
+     * 「变了」按块哈希判定，与新块（上次还没有这个 ID）无关：新增块没有旧版本可回，
+     * 只改 ID 行属性也不产生历史。整篇日志只改一行时切不出知识块，自然不记录。
+     * 与补 ID/敏感标记同一性质：失败只告警，绝不能因此丢掉用户正文。
+     */
+    private void recordBlockHistory(NoteDto note, String previousBody) {
+        int max = AppConfig.getInstance().getInt(ConfigKeys.KB_BLOCK_HISTORY_MAX);
+        if (max <= 0 || note.encrypted || previousBody == null || previousBody.isEmpty()) {
+            return;
+        }
+        try {
+            ChunkProfile profile = ChunkProfile.forNote(note.noteType, note.layer);
+            List<KnowledgeBlock> before = new DefaultChunker().chunk(note.key, note.desc, previousBody, profile);
+            Map<String, String> after = new HashMap<>();
+            for (KnowledgeBlock block : new DefaultChunker().chunk(note.key, note.desc, note.bodyMd, profile)) {
+                after.put(block.id(), block.contentHash());
+            }
+            List<KnowledgeBlock> changed = new ArrayList<>();
+            for (KnowledgeBlock block : before) {
+                String hash = after.get(block.id());
+                if (hash != null && !hash.equals(block.contentHash()) && BlockIdCodec.isValidId(block.id())) {
+                    changed.add(block);
+                }
+            }
+            if (changed.isEmpty()) {
+                return;
+            }
+            blockRepository.recordHistory(note.key, Math.max(0, note.version - 1), changed,
+                    System.currentTimeMillis(), max);
+            logger.info("[NoteService] 已留块历史: {} {} 块", note.key, changed.size());
+        } catch (RuntimeException e) {
+            logger.warn("[NoteService] 记录块历史失败，继续保存: {} - {}", note.key, e.getMessage());
+        }
+    }
+
+    /**
+     * 改一个块的治理属性：type / scope / by / src，写在 ID 行上，不碰正文。
+     *
+     * 与 AI 直接改写、状态标记走同一条保存路径，目录与差量索引照常刷新。
+     * 属性没变时不保存，另一端不会因为一次点击多出一个版本号。
+     *
+     * @return 保存后的笔记版本；没变化时是当前版本
+     */
+    public int updateBlockAttributes(String blockId, String type, String scope,
+                                     String supersededBy, List<String> sources) {
+        KnowledgeBlock block = blockRepository.getBlock(blockId)
+                .orElseThrow(() -> new IllegalArgumentException("知识块不存在: " + blockId));
+        NoteDto note = loadByKey(block.noteKey());
+        if (note == null) {
+            throw new IllegalArgumentException("笔记不存在: " + block.noteKey());
+        }
+        if (note.encrypted) {
+            throw new IllegalStateException("私密笔记的正文在服务端只是密文，改不了块属性");
+        }
+        String body = note.bodyMd == null ? "" : note.bodyMd;
+        String next = BlockAttributes.apply(body, block.id(), type, scope, supersededBy, sources);
+        if (next.equals(body)) {
+            return note.version;
+        }
+        note.bodyMd = next;
+        note.updatedAt = System.currentTimeMillis();
+        save(note);
+        return note.version;
+    }
+
+    /**
+     * 改一个块的治理状态：draft / verified / deprecated / archived，写在 ID 行上。
+     *
+     * 与 {@link #updateBlockAttributes} 同一条保存路径：没变化就不保存，索引与目录照常刷新。
+     *
+     * @return 保存后的笔记版本；没变化时是当前版本
+     */
+    public int updateBlockStatus(String blockId, String status) {
+        KnowledgeBlock block = blockRepository.getBlock(blockId)
+                .orElseThrow(() -> new IllegalArgumentException("知识块不存在: " + blockId));
+        NoteDto note = loadByKey(block.noteKey());
+        if (note == null) {
+            throw new IllegalArgumentException("笔记不存在: " + block.noteKey());
+        }
+        if (note.encrypted) {
+            throw new IllegalStateException("私密笔记的正文在服务端只是密文，改不了块状态");
+        }
+        String body = note.bodyMd == null ? "" : note.bodyMd;
+        String next = BlockStatus.apply(body, block.id(), status);
+        if (next.equals(body)) {
+            return note.version;
+        }
+        note.bodyMd = next;
+        note.updatedAt = System.currentTimeMillis();
+        save(note);
+        return note.version;
+    }
+
+    /** 回滚一个块到某一版历史正文之后的结果。 */
+    public record RollbackOutcome(String noteKey, String blockId, int version, String title, boolean changed) {
+    }
+
+    /**
+     * 把块回滚到指定历史版本：只恢复标题与正文，ID 行与当前治理状态保持不动。
+     *
+     * 回滚本身也是一次普通保存：会生成新版本号，并为主板当前内容再留一份历史，
+     * 所以「回滚错了」可以再回滚回去。
+     */
+    public RollbackOutcome rollbackBlock(String blockId, long historyId) {
+        BlockCatalog.HistoryRow row = blockRepository.historyEntry(historyId)
+                .orElseThrow(() -> new IllegalArgumentException("历史版本不存在: " + historyId));
+        String knowledge = BlockSensitivity.knowledgeId(blockId);
+        if (!row.blockId().equals(knowledge)) {
+            throw new IllegalArgumentException("历史版本 " + historyId + " 不属于块 " + knowledge);
+        }
+        KnowledgeBlock block = blockRepository.getBlock(knowledge)
+                .orElseThrow(() -> new IllegalArgumentException("块已不存在，无法回滚: " + knowledge));
+        NoteDto note = loadByKey(block.noteKey());
+        if (note == null) {
+            throw new IllegalArgumentException("笔记不存在: " + block.noteKey());
+        }
+        if (note.encrypted) {
+            throw new IllegalStateException("私密笔记的正文在服务端只是密文，不能回滚");
+        }
+        String text = note.bodyMd == null ? "" : note.bodyMd;
+        String next;
+        try {
+            next = BlockSpanEditor.replace(text, block, row.title(), row.body());
+        } catch (IllegalStateException e) {
+            throw new IllegalStateException("回滚不了：" + e.getMessage(), e);
+        }
+        if (next.equals(text)) {
+            return new RollbackOutcome(note.key, knowledge, note.version, row.title(), false);
+        }
+        note.bodyMd = next;
+        note.updatedAt = System.currentTimeMillis();
+        save(note);
+        return new RollbackOutcome(note.key, knowledge, note.version, row.title(), true);
+    }
+
+    /**
      * 主密码变更后，把所有私密笔记的 DEK 用新主密码重新包裹。
      *
      * 分两阶段：先把每篇都用旧主密码解开并全部校验通过，再统一落盘。
@@ -302,13 +566,20 @@ public class NoteService implements AutoCloseable {
             return fileStorage.loadById(id);
         }
 
-        // 从文件读取正文
-        NoteDto fileData = fileStorage.loadById(id);
+        // 从文件读取正文：索引知道 key 就直接定位目录，v2 分片也走同一条路
+        NoteDto fileData = indexData.key == null || indexData.key.isEmpty()
+                ? null : fileStorage.loadByKey(indexData.key);
+        // 目录名是 key 简化后的结果，可能撞名；id 对不上就回退全扫，宁慢不读错
+        if (fileData == null || (indexData.id != null && !indexData.id.equals(fileData.id))) {
+            fileData = fileStorage.loadById(id);
+        }
         if (fileData != null) {
             // 合并：使用索引的元数据 + 文件的正文
             indexData.bodyMd = fileData.bodyMd;
             indexData.frontMatter = fileData.frontMatter;
             copyCryptoFields(fileData, indexData);
+            // 分片笔记的分片策略只存在于 _meta.yaml，库里没有这一列
+            indexData.shardPolicy = fileData.shardPolicy;
         }
 
         return indexData;
@@ -340,12 +611,17 @@ public class NoteService implements AutoCloseable {
             return null;
         }
 
-        // 从文件读取正文
-        NoteDto fileData = fileStorage.loadById(indexData.id);
+        // 从文件读取正文：key 直接定位目录，v1 单文件与 v2 分片都由 loadFromFile 分流
+        NoteDto fileData = fileStorage.loadByKey(key);
+        if (fileData == null || (indexData.id != null && !indexData.id.equals(fileData.id))) {
+            fileData = fileStorage.loadById(indexData.id);
+        }
         if (fileData != null) {
             indexData.bodyMd = fileData.bodyMd;
             indexData.frontMatter = fileData.frontMatter;
             copyCryptoFields(fileData, indexData);
+            // 分片笔记的分片策略只存在于 _meta.yaml，库里没有这一列
+            indexData.shardPolicy = fileData.shardPolicy;
         }
 
         return indexData;
@@ -419,13 +695,6 @@ public class NoteService implements AutoCloseable {
         }
 
         logger.info("[NoteService] 已恢复笔记: " + key);
-    }
-
-    /**
-     * 获取所有笔记命令列表
-     */
-    public List<NoteDto> getAllCommands() {
-        return repository.findAllCommandsAndDescriptions();
     }
 
     /**
@@ -546,8 +815,7 @@ public class NoteService implements AutoCloseable {
             // 获取数据库中所有笔记的 key，含回收站里软删除的那些。必须用
             // findAllKeysIncludingDeleted：正文只存在文件里，用未删除集合判定会把回收站
             // 笔记的本地文件当孤立文件删掉，之后恢复只能得到一篇空正文笔记。
-            // findAllCommandsAndDescriptions 又为了生成 all 聚合过滤掉 all 本身，
-            // 拿它判定会把 all 每次误删再等云同步拉回旧版本。
+            // 已退役的 all 聚合也在这份集合里——它虽然不再同步，本地副本仍要保留。
             Set<String> dbKeys = new HashSet<>(repository.findAllKeysIncludingDeleted());
             
             logger.info("[NoteService] 数据库中有 {} 个笔记", dbKeys.size());

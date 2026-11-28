@@ -1,5 +1,7 @@
 package com.gt.eval;
 
+import com.gt.kb.id.BlockIdCodec;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -15,10 +17,32 @@ import java.util.Set;
  */
 public final class EvalQueries {
 
-    /** 一条期望命中。title 为空表示笔记级命中（该笔记任意块都算）。 */
-    public record Expect(String note, String title) {
+    /**
+     * 一条期望命中，列表内多项是「或」关系。
+     *
+     * block 是主写法：知识块 ID（ku_xxx），命中按块身份判定，块内小节不再影响结果，
+     * 也不再受「小节标题 vs 父块标题」这种展示口径影响。note 可选，用来额外约束归属。
+     * note/title 是阶段0 的兼容写法：title 为空表示整篇笔记任意块都算命中。
+     * 行尾可以用 {@code # 说明} 写注释，解析时会剥掉。
+     */
+    public record Expect(String note, String title, String block) {
+        public Expect {
+            note = note == null ? "" : note;
+            title = title == null ? "" : title;
+            block = block == null ? "" : block;
+        }
+
+        /** 仅供旧测试与旧调用方构造 note/title 期望。 */
+        public Expect(String note, String title) {
+            this(note, title, "");
+        }
+
+        public boolean hasBlock() {
+            return !block.isEmpty();
+        }
+
         public boolean noteLevel() {
-            return title == null || title.isEmpty();
+            return !hasBlock() && title.isEmpty();
         }
     }
 
@@ -133,6 +157,7 @@ public final class EvalQueries {
         switch (key) {
             case "note" -> b.note = value;
             case "title" -> b.title = value;
+            case "block" -> b.block = value;
             default -> throw error(lineNo, "expect 下未知字段 '" + key + "'");
         }
     }
@@ -146,8 +171,23 @@ public final class EvalQueries {
     }
 
     private static String unquote(String value) {
-        if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
-            return value.substring(1, value.length() - 1);
+        String v = stripComment(value.trim());
+        if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+            return v.substring(1, v.length() - 1);
+        }
+        return v;
+    }
+
+    /** 剥掉值后面的 {@code # 注释}；引号内的 # 与紧贴文字的 #（如 C#）保持原样。 */
+    private static String stripComment(String value) {
+        boolean quoted = false;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"') {
+                quoted = !quoted;
+            } else if (!quoted && c == '#' && i > 0 && Character.isWhitespace(value.charAt(i - 1))) {
+                return value.substring(0, i).trim();
+            }
         }
         return value;
     }
@@ -176,17 +216,32 @@ public final class EvalQueries {
             if (isBlank(kind)) {
                 throw error(lineNo, id + " 缺少 kind");
             }
+            if (!"human".equals(profile) && !"ai".equals(profile)) {
+                throw error(lineNo, id + " 的 profile 只能是 human 或 ai");
+            }
             if (expects.isEmpty()) {
                 throw error(lineNo, id + " 缺少 expect");
             }
             List<Expect> list = new ArrayList<>();
             for (ExpectBuilder e : expects) {
-                if (isBlank(e.note)) {
-                    throw error(lineNo, id + " 的 expect 缺少 note");
+                if (isBlank(e.note) && isBlank(e.block)) {
+                    throw error(lineNo, id + " 的 expect 至少要有 note 或 block");
                 }
-                list.add(new Expect(e.note, e.title));
+                list.add(new Expect(e.note, e.title, normalizeBlock(e.block, lineNo, id)));
             }
             return new Query(id, text, kind, profile, list);
+        }
+
+        /** 块 ID 三种写法（ku_xxx / ku:xxx / 裸 8 位）都归成模型形态，写错直接报行号。 */
+        private static String normalizeBlock(String raw, int lineNo, String id) {
+            if (isBlank(raw)) {
+                return "";
+            }
+            try {
+                return BlockIdCodec.normalize(raw);
+            } catch (IllegalArgumentException e) {
+                throw error(lineNo, id + " 的 expect 块 ID 不合法: " + raw);
+            }
         }
 
         private static boolean isBlank(String s) {
@@ -197,5 +252,6 @@ public final class EvalQueries {
     private static final class ExpectBuilder {
         String note;
         String title;
+        String block;
     }
 }

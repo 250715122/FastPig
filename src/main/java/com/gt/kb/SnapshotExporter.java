@@ -6,6 +6,7 @@ import com.gt.NoteDto;
 import com.gt.kb.chunk.ChunkProfile;
 import com.gt.kb.chunk.DefaultChunker;
 import com.gt.kb.chunk.IndexBlocks;
+import com.gt.kb.govern.SensitiveMask;
 import com.gt.kb.id.BlockIdCodec;
 import com.gt.kb.id.BlockSensitivity;
 import com.gt.kb.id.BlockStatus;
@@ -79,7 +80,7 @@ public final class SnapshotExporter {
      */
     public record Counts(int scanned, int exportedNotes, int exportedBlocks, int skipDeleted,
                          int skipEncrypted, int skipVisibility, int skipNoBlocks,
-                         int dropRestrictedBlocks, int secretMarks) {
+                         int dropRestrictedBlocks, int secretMarks, int dropHighBlocks) {
     }
 
     public record Result(List<ExportNote> notes, Counts counts) {
@@ -166,6 +167,7 @@ public final class SnapshotExporter {
                 + "，已删除: " + c.skipDeleted()
                 + "，没有可导出的块: " + c.skipNoBlocks());
         System.out.println("剔除 - 已废弃/归档块: " + c.dropRestrictedBlocks()
+                + " 个，high 块: " + c.dropHighBlocks()
                 + " 个，敏感标记: " + c.secretMarks() + " 处");
         for (ExportNote note : r.notes()) {
             System.out.println("  " + note.key() + "  [" + note.domain() + "/" + note.topic() + "]  "
@@ -175,7 +177,7 @@ public final class SnapshotExporter {
     }
 
     /** --out 指到笔记库或安装目录，就等于让导出物躺在 scanAllNotes 的扫描范围里，坚决拒绝。 */
-    static boolean isNoteBase(Path target) {
+    public static boolean isNoteBase(Path target) {
         return Files.isDirectory(target.resolve("notes")) || Files.isRegularFile(target.resolve("fastpig.db"));
     }
 
@@ -195,7 +197,7 @@ public final class SnapshotExporter {
 
         List<ExportNote> out = new ArrayList<>();
         int scanned = 0, skipDeleted = 0, skipEncrypted = 0, skipVisibility = 0, skipNoBlocks = 0,
-                dropRestricted = 0, secretMarks = 0, blocks = 0;
+                dropRestricted = 0, secretMarks = 0, blocks = 0, dropHigh = 0;
 
         for (NoteDto note : sorted) {
             if (note == null || note.key == null || note.key.isBlank()) {
@@ -226,6 +228,11 @@ public final class SnapshotExporter {
                     dropRestricted++;
                     continue;
                 }
+                // high 仍留在索引里给人档位搜，但快照是给 AI 的，必须在这里再挡一次
+                if (BlockMeta.SENS_HIGH.equals(doc.meta().sensitivity())) {
+                    dropHigh++;
+                    continue;
+                }
                 kept.add(toExportBlock(note, doc));
             }
             if (kept.isEmpty()) {
@@ -238,20 +245,22 @@ public final class SnapshotExporter {
                     note.noteType, note.layer, sourceOf(note), note.updatedAt, aiBody(note, body), kept));
         }
         return new Result(out, new Counts(scanned, out.size(), blocks, skipDeleted, skipEncrypted,
-                skipVisibility, skipNoBlocks, dropRestricted, secretMarks));
+                skipVisibility, skipNoBlocks, dropRestricted, secretMarks, dropHigh));
     }
 
     private static ExportBlock toExportBlock(NoteDto note, KnowledgeBlock doc) {
-        return new ExportBlock(doc.id(), note.key, IndexBlocks.descOf(note), doc.title(),
-                doc.pathText(), doc.meta().status(), note.domain, note.topic, note.noteType,
-                note.layer, sourceOf(note), doc.startLine(), doc.endLine(), doc.body());
+        return new ExportBlock(doc.id(), note.key, IndexBlocks.descOf(note),
+                SensitiveMask.forAi(doc.title()), SensitiveMask.forAi(doc.pathText()),
+                doc.meta().status(), note.domain, note.topic, note.noteType,
+                note.layer, sourceOf(note), doc.startLine(), doc.endLine(),
+                SensitiveMask.forAi(doc.body()));
     }
 
-    /** 与 AI 档位命中笔记名文档时同一条路：整篇正文，再按同一套规则逐行剔除。 */
+    /** 与 AI 档位命中笔记名文档时同一条路：整篇正文，再按同一套规则逐行剔除、逐规则打码。 */
     private static String aiBody(NoteDto note, String body) {
         List<KnowledgeBlock> knowledge = new DefaultChunker().chunk(note.key, note.desc, body,
                 ChunkProfile.forNote(note.noteType, note.layer));
-        return IndexBlocks.bodyForAi(body, knowledge);
+        return SensitiveMask.forAi(IndexBlocks.bodyForAi(body, knowledge));
     }
 
     private static String sourceOf(NoteDto note) {
@@ -301,8 +310,8 @@ public final class SnapshotExporter {
         Manifest manifest = new Manifest(Instant.now().toString(), base.toAbsolutePath().toString(),
                 new Rule(NoteDto.VISIBILITY_AI,
                         List.of(BlockMeta.STATUS_DEPRECATED, BlockMeta.STATUS_ARCHIVED),
-                        BlockIdCodec.SENSITIVITY_SECRET, false, false,
-                        "IndexBlocks.of(note)", "IndexBlocks.bodyForAi(body, chunker.chunk(note))",
+                        BlockIdCodec.SENSITIVITY_SECRET + "," + BlockMeta.SENS_HIGH, false, false,
+                        "IndexBlocks.of(note)", "IndexBlocks.bodyForAi(body, chunker.chunk(note)) + SensitiveMask",
                         "以 " + IndexBlocks.NOTE_SUFFIX + " 结尾的文档代表整篇，落在 by-topic 正文里"),
                 result.counts(), topicEntries, noteEntries);
         Files.writeString(out.resolve(MANIFEST), PRETTY.toJson(manifest) + "\n", StandardCharsets.UTF_8);

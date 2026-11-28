@@ -4,10 +4,13 @@ import com.gt.AppConfig;
 import com.gt.NoteDto;
 import com.gt.config.ConfigKeys;
 import com.gt.kb.chunk.IndexBlocks;
+import com.gt.kb.govern.SensitiveMask;
 import com.gt.kb.model.BlockMeta;
+import com.gt.kb.model.BlockVector;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockRepository;
 import com.gt.kb.search.HybridSearcher;
+import com.gt.kb.search.QueryAliases;
 import com.gt.kb.search.RrfFusion;
 import com.gt.kb.search.RrfFusion.Channel;
 import com.gt.kb.search.RrfFusion.Fused;
@@ -19,8 +22,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
-import org.apache.lucene.analysis.cn.smart.SmartChineseAnalyzer;
-import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.document.*;
@@ -56,8 +57,11 @@ public class LuceneVectorSearchService implements VectorSearchService {
      * 否则旧索引里的文档匹配不上新的 docId，差量比对会全部落空。
      * 版本 3：docId 改为块 ID，字段按块级索引重排，新增分类过滤字段与 BM25 文本字段。
      * 版本 4：新增笔记更新时间存储字段，供 AI 档位返回来源信息（不参与打分，指标不受影响）。
+     * 版本 5：新增块分级敏感度字段，AI 档位在查询期排除 high（人档位不受影响）。
+     * 版本 6：向量另存一份 StoredField，供去重/健康报告复用索引里已有的向量，不再重新 embedding。
+     * 版本 8：切块规则 v3（只按 ATX 标题切、日志整篇一块），块边界变了，旧索引必须整体重建。
      */
-    private static final int SCHEMA_VERSION = 4;
+    private static final int SCHEMA_VERSION = 8;
     private static final String SCHEMA_FILE = ".schema_version";
 
     // 字段名
@@ -73,8 +77,11 @@ public class LuceneVectorSearchService implements VectorSearchService {
     private static final String FIELD_START_LINE = "start_line";
     private static final String FIELD_END_LINE = "end_line";
     private static final String FIELD_VECTOR = "vector";
+    /** KNN 向量本身不可读回，另存一份原始 float 字节，近重复检查直接用，避免重新推理。 */
+    private static final String FIELD_VECTOR_STORED = "vector_stored";
     private static final String FIELD_TYPE = "type";
     private static final String FIELD_STATUS = "status";
+    private static final String FIELD_SENSITIVE = "sensitive";
     private static final String FIELD_DOMAIN = "domain";
     private static final String FIELD_TOPIC = "topic";
     private static final String FIELD_VISIBILITY = "visibility";
@@ -82,10 +89,14 @@ public class LuceneVectorSearchService implements VectorSearchService {
     private static final String FIELD_CONTENT_HASH = "content_hash";
     private static final String FIELD_NOTE_META = "note_meta";
     private static final String FIELD_UPDATED_AT = "updated_at";
+    // 治理属性随命中一起返回：已废弃的块要能当场指出「请参考 → 新块」，适用范围/来源给人和 AI 看
+    private static final String FIELD_SUPERSEDED_BY = "superseded_by";
+    private static final String FIELD_SCOPE = "scope";
+    private static final String FIELD_SOURCES = "sources";
 
-    /** 增量比对只读这四个字段，不必把摘要等无关存储字段一起反序列化。 */
+    /** 增量比对只读这五个字段，不必把摘要等无关存储字段一起反序列化。 */
     private static final Set<String> STATE_FIELDS =
-            Set.of(FIELD_DOC_ID, FIELD_CONTENT_HASH, FIELD_NOTE_META, FIELD_STATUS);
+            Set.of(FIELD_DOC_ID, FIELD_CONTENT_HASH, FIELD_NOTE_META, FIELD_STATUS, FIELD_SENSITIVE);
 
     /**
      * 精确通道只认查询里的 ASCII 串：命令、参数、配置项、报错。中文部分交给 BM25 与向量，
@@ -380,7 +391,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
             BlockState state = old.get(block.id());
             if (state == null || !state.contentHash().equals(block.contentHash())
                     || !state.noteMeta().equals(meta)
-                    || !state.status().equals(block.meta().status())) {
+                    || !state.status().equals(block.meta().status())
+                    || !state.sensitivity().equals(block.meta().sensitivity())) {
                 changed.add(block);
             }
         }
@@ -525,7 +537,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
                     blocks.put(id, new BlockState(
                             Objects.requireNonNullElse(doc.get(FIELD_CONTENT_HASH), ""),
                             Objects.requireNonNullElse(doc.get(FIELD_NOTE_META), ""),
-                            Objects.requireNonNullElse(doc.get(FIELD_STATUS), BlockMeta.STATUS_DRAFT)));
+                            Objects.requireNonNullElse(doc.get(FIELD_STATUS), BlockMeta.STATUS_DRAFT),
+                            Objects.requireNonNullElse(doc.get(FIELD_SENSITIVE), BlockMeta.SENS_NONE)));
                 }
             }
         } catch (Exception e) {
@@ -536,7 +549,47 @@ public class LuceneVectorSearchService implements VectorSearchService {
         
         return blocks;
     }
-    
+
+    /**
+     * 索引里全部文档的向量快照，供近重复检查复用，不重新 embedding。
+     *
+     * 返回的是索引文档粒度：超长知识块的二次切分段（{@code ku_xxx#p2}）与笔记名文档也在其中，
+     * 调用方按 block_id 与块目录对齐，对不上的跳过。只读模式同样可用——它读的是对端提交的索引。
+     */
+    public List<BlockVector> allVectors() {
+        List<BlockVector> out = new ArrayList<>();
+        if (!available) {
+            return out;
+        }
+
+        lock.readLock().lock();
+        try {
+            IndexSearcher s = searcher;
+            if (s == null) {
+                return out;
+            }
+            StoredFields storedFields = s.storedFields();
+            Set<String> fields = Set.of(FIELD_DOC_ID, FIELD_BLOCK_ID, FIELD_NOTE_KEY, FIELD_VECTOR_STORED);
+            for (LeafReaderContext leaf : s.getIndexReader().leaves()) {
+                int maxDoc = leaf.reader().maxDoc();
+                for (int i = 0; i < maxDoc; i++) {
+                    Document doc = storedFields.document(leaf.docBase + i, fields);
+                    float[] vector = fromBytes(doc.getBinaryValue(FIELD_VECTOR_STORED));  // BytesRef 重载
+                    String docId = doc.get(FIELD_DOC_ID);
+                    if (vector == null || docId == null) {
+                        continue;
+                    }
+                    out.add(new BlockVector(docId, doc.get(FIELD_BLOCK_ID), doc.get(FIELD_NOTE_KEY), vector));
+                }
+            }
+        } catch (Exception e) {
+            logger.error("读取块向量失败: {}", e.getMessage(), e);
+        } finally {
+            lock.readLock().unlock();
+        }
+        return out;
+    }
+
     /**
      * 差量更新笔记索引。
      * 在写锁内执行：按 doc_id 删除消失的块，按 doc_id 覆盖写入变化的块，单次 commit + refreshReader。
@@ -606,6 +659,9 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
         logger.debug("搜索查询: {}", query);
 
+        // 缩写归一后的文本进三个通道；展示与日志仍用用户原词
+        String effectiveQuery = QueryAliases.expand(query);
+
         // 只读模式下没有写入方会触发 refresh，靠这里按节流重开 reader 才能看到对端的新提交
         if (readOnly) {
             refreshReadOnly();
@@ -613,7 +669,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
         // ONNX 推理耗时可观，放在读锁内会和索引写入互相拖累。
         // 推理本身不需要 searcher，所以先在锁外算好向量，进锁后再取 searcher。
-        float[] queryVector = embedder.embed(query);
+        float[] queryVector = embedder.embed(effectiveQuery);
 
         lock.readLock().lock();
         try {
@@ -624,20 +680,28 @@ public class LuceneVectorSearchService implements VectorSearchService {
             }
 
             SearchContext ctx = new SearchContext(s, queryVector, filter);
-            List<Fused> fused = new HybridSearcher(ctx).search(query, profile, filter);
+            List<Fused> fused = new HybridSearcher(ctx).search(effectiveQuery, profile, filter);
             List<Fused> merged = RrfFusion.mergeGroups(fused, ctx::groupOf);
 
-            double penalty = AppConfig.getInstance().getDouble(ConfigKeys.SEARCH_DEPRECATED_PENALTY);
+            double deprecatedPenalty = AppConfig.getInstance().getDouble(ConfigKeys.SEARCH_DEPRECATED_PENALTY);
+            double rawPenalty = AppConfig.getInstance().getDouble(ConfigKeys.SEARCH_RAW_PENALTY);
             for (Fused hit : merged) {
                 VectorSearchResult r = ctx.hits.get(hit.docKey());
                 if (r == null) {
                     continue;
                 }
                 r.channels = hit.channels();
-                // 已废弃只降权不排除：人还要看到它，并知道它已废弃
-                boolean deprecated = profile == SearchProfile.HUMAN
-                        && BlockMeta.STATUS_DEPRECATED.equals(r.status);
-                r.score = (float) (deprecated ? hit.score() * penalty : hit.score());
+                // 已废弃与原始层都只降权不排除：人还要看到它，并知道它是哪一种
+                double factor = 1.0;
+                if (profile == SearchProfile.HUMAN) {
+                    if (BlockMeta.STATUS_DEPRECATED.equals(r.status)) {
+                        factor *= deprecatedPenalty;
+                    }
+                    if (NoteDto.LAYER_RAW.equals(r.layer)) {
+                        factor *= rawPenalty;
+                    }
+                }
+                r.score = (float) (hit.score() * factor);
                 out.add(r);
             }
         } catch (Exception e) {
@@ -651,8 +715,25 @@ public class LuceneVectorSearchService implements VectorSearchService {
         List<VectorSearchResult> picked = applyPerNoteQuota(out, topK, profile.perNoteQuota());
         if (profile.fullBody()) {
             fillFullBody(picked);
+            maskForAi(picked);
         }
         return picked;
+    }
+
+    /**
+     * AI 出口打码。high 已经在查询期被过滤掉，这里盖的是 medium：内网地址、客户名这类
+     * 「让模型知道有这件事、但不必知道具体值」的内容。标题与面包屑一并打码——
+     * 它们同样来自笔记正文，只打正文等于把口令留在标题里送出去。
+     *
+     * 放在 fillFullBody 之后：未注入块仓库时正文退回摘要，摘要一样要盖。
+     */
+    private static void maskForAi(List<VectorSearchResult> results) {
+        for (VectorSearchResult r : results) {
+            r.content = SensitiveMask.forAi(r.content);
+            r.sectionTitle = SensitiveMask.forAi(r.sectionTitle);
+            r.h1Title = SensitiveMask.forAi(r.h1Title);
+            r.path = SensitiveMask.forAi(r.path);
+        }
     }
 
     /**
@@ -838,6 +919,10 @@ public class LuceneVectorSearchService implements VectorSearchService {
             builder.add(new TermQuery(new Term(FIELD_LAYER, value)), BooleanClause.Occur.MUST_NOT);
             negative++;
         }
+        for (String value : filter.excludeSensitivities()) {
+            builder.add(new TermQuery(new Term(FIELD_SENSITIVE, value)), BooleanClause.Occur.MUST_NOT);
+            negative++;
+        }
         if (positive + negative == 0) {
             return null;
         }
@@ -862,10 +947,7 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
     /** 分词器可切换；切换后必须全量重建索引，故 index.analyzer 标了 needsReindex。 */
     private static Analyzer analyzerOf(String name) {
-        if ("smartcn".equalsIgnoreCase(name)) {
-            return new SmartChineseAnalyzer();
-        }
-        return new StandardAnalyzer();
+        return com.gt.kb.text.Analyzers.forName(name);
     }
 
     private static VectorSearchResult hydrate(Document doc) {
@@ -880,6 +962,10 @@ public class LuceneVectorSearchService implements VectorSearchService {
         r.startLine = intField(doc, FIELD_START_LINE);
         r.content = doc.get(FIELD_SNIPPET);
         r.status = Objects.requireNonNullElse(doc.get(FIELD_STATUS), "");
+        r.layer = Objects.requireNonNullElse(doc.get(FIELD_LAYER), "");
+        r.supersededBy = Objects.requireNonNullElse(doc.get(FIELD_SUPERSEDED_BY), "");
+        r.scope = Objects.requireNonNullElse(doc.get(FIELD_SCOPE), "");
+        r.sources = splitCsv(doc.get(FIELD_SOURCES));
         r.updatedAt = longField(doc, FIELD_UPDATED_AT);
         return r;
     }
@@ -1053,6 +1139,14 @@ public class LuceneVectorSearchService implements VectorSearchService {
         doc.add(new StoredField(FIELD_END_LINE, block.endLine()));
         doc.add(new StringField(FIELD_TYPE, blockType(block, note), Field.Store.YES));
         doc.add(new StringField(FIELD_STATUS, block.meta().status(), Field.Store.YES));
+        // 笔记名文档代表整篇笔记，不认领任何块的身份属性
+        doc.add(new StoredField(FIELD_SUPERSEDED_BY,
+                IndexBlocks.isNoteDoc(block) ? "" : block.meta().supersededBy()));
+        doc.add(new StoredField(FIELD_SCOPE,
+                IndexBlocks.isNoteDoc(block) ? "" : block.meta().scope()));
+        doc.add(new StoredField(FIELD_SOURCES,
+                IndexBlocks.isNoteDoc(block) ? "" : String.join(",", block.meta().sources())));
+        doc.add(new StringField(FIELD_SENSITIVE, block.meta().sensitivity(), Field.Store.YES));
         doc.add(new StringField(FIELD_DOMAIN, nullToEmpty(note.domain), Field.Store.YES));
         doc.add(new StringField(FIELD_TOPIC, nullToEmpty(note.topic), Field.Store.YES));
         doc.add(new StringField(FIELD_VISIBILITY, nullToEmpty(note.effectiveVisibility()), Field.Store.YES));
@@ -1061,7 +1155,35 @@ public class LuceneVectorSearchService implements VectorSearchService {
         doc.add(new StoredField(FIELD_NOTE_META, noteMeta(note)));
         doc.add(new StoredField(FIELD_UPDATED_AT, note.updatedAt));
         doc.add(new KnnFloatVectorField(FIELD_VECTOR, indexed.vector(), VectorSimilarityFunction.COSINE));
+        doc.add(new StoredField(FIELD_VECTOR_STORED, toBytes(indexed.vector())));
         return doc;
+    }
+
+    private static byte[] toBytes(float[] vector) {
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(vector.length * Float.BYTES);
+        for (float v : vector) {
+            buf.putFloat(v);
+        }
+        return buf.array();
+    }
+
+    private static float[] fromBytes(org.apache.lucene.util.BytesRef ref) {
+        if (ref == null) {
+            return null;
+        }
+        return fromBytes(java.util.Arrays.copyOfRange(ref.bytes, ref.offset, ref.offset + ref.length));
+    }
+
+    private static float[] fromBytes(byte[] bytes) {
+        if (bytes == null || bytes.length % Float.BYTES != 0) {
+            return null;
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes);
+        float[] out = new float[bytes.length / Float.BYTES];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = buf.getFloat();
+        }
+        return out;
     }
 
     /** 块级 type 为空表示继承笔记的 noteType。 */
@@ -1086,6 +1208,20 @@ public class LuceneVectorSearchService implements VectorSearchService {
 
     private static String nullToEmpty(String value) {
         return value == null ? "" : value;
+    }
+
+    private static List<String> splitCsv(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (String part : raw.split(",")) {
+            String v = part.strip();
+            if (!v.isEmpty()) {
+                out.add(v);
+            }
+        }
+        return List.copyOf(out);
     }
 
     /** 行号、时间戳以数值型 StoredField 落盘，doc.get 取不到，必须走 numericValue。 */
@@ -1114,8 +1250,8 @@ public class LuceneVectorSearchService implements VectorSearchService {
     public record IndexedBlock(NoteDto note, KnowledgeBlock block, float[] vector) {
     }
 
-    /** 差量比对依据：块内容哈希 + 笔记级分类签名 + 块状态，任一不同就要重写这条文档。 */
-    public record BlockState(String contentHash, String noteMeta, String status) {
+    /** 差量比对依据：块内容哈希 + 笔记级分类签名 + 块状态 + 分级敏感度，任一不同就要重写这条文档。 */
+    public record BlockState(String contentHash, String noteMeta, String status, String sensitivity) {
     }
 
     /** 一个通道的查询构造器，允许抛 IOException 由调用方统一兜住。 */
@@ -1226,6 +1362,10 @@ public class LuceneVectorSearchService implements VectorSearchService {
         public int startLine;     // 块首行号（1 起，相对去掉 front matter 的正文）
         public String content;    // 人档位是摘要，AI 档位回源取完整正文
         public String status;     // 块状态，deprecated 要在 UI 上标出来
+        public String layer;      // 笔记层 curated/raw；人档位据此对原始层降权
+        public String supersededBy; // 取代本块的新块 ID；非空时结果里要提示「请参考 → 它」
+        public String scope;      // 适用范围，自由文本
+        public List<String> sources = List.of(); // 来源块 ID
         public long updatedAt;    // 所属笔记更新时间，AI 档位判断知识新鲜度用
         public Set<Channel> channels = Set.of();  // 命中通道，调参时看哪个通道起了作用
         public float score;       // RRF 融合分，已废弃块再乘降权系数

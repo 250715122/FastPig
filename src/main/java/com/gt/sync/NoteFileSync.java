@@ -1,10 +1,18 @@
 package com.gt.sync;
 
+import com.gt.AppConfig;
 import com.gt.NoteDto;
 import com.gt.cloud.CloudFileInfo;
 import com.gt.cloud.CloudStorageFactory;
 import com.gt.cloud.CloudStorageProvider;
+import com.gt.config.ConfigKeys;
+import com.gt.kb.KbDirectory;
 import com.gt.kb.Taxonomy;
+import com.gt.kb.shard.BlockMerge;
+import com.gt.kb.shard.NoteMeta;
+import com.gt.kb.shard.ShardManifest;
+import com.gt.kb.shard.ShardedNoteStore;
+import com.gt.kb.shard.StorageFormat;
 import com.gt.service.NoteService;
 import com.gt.storage.NoteFileStorage;
 import com.gt.vector.VectorSearchManager;
@@ -12,8 +20,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +53,11 @@ public class NoteFileSync {
     private final NoteFileStorage fileStorage;
     private final CloudStorageProvider cloudProvider;
     private NoteService noteService;
+
+    /** 云端笔记格式高于本机支持时置位，本轮同步据此中止并提示升级。 */
+    private volatile String abortMessage;
+    /** 本轮有多少篇云端分片笔记因为本机还是 v1 而跳过下载，用于汇总提示迁移。 */
+    private final AtomicInteger migrationHints = new AtomicInteger();
 
     public NoteFileSync(NoteFileStorage fileStorage) {
         this(fileStorage, CloudStorageFactory.getProvider());
@@ -74,9 +91,12 @@ public class NoteFileSync {
         logger.info("[NoteFileSync] 开始上传同步到云端...");
         long startTime = System.currentTimeMillis();
         boolean overallOk = true;
+        abortMessage = null;
+        migrationHints.set(0);
 
+        Path notesDir = fileStorage.getNotesDir();
+        SyncUploadState uploadState = SyncUploadState.load(notesDir);
         try {
-            Path notesDir = fileStorage.getNotesDir();
             SyncMetadata syncMeta = SyncMetadata.load(notesDir);
             normalizeSyncMeta(syncMeta);
             long lastSyncTime = syncMeta.getLastSyncTime();
@@ -92,11 +112,14 @@ public class NoteFileSync {
 
             // 获取云端已存在的笔记列表（用于判断本地笔记是否需要上传）
             Set<String> cloudFolders = new HashSet<>();
+            boolean cloudHasMeta = false;
             try {
                 List<CloudFileInfo> cloudFiles = cloudProvider.listFiles("");
                 for (CloudFileInfo f : cloudFiles) {
                     if (f.isDirectory() && isNoteFolderName(f.getName())) {
                         cloudFolders.add(f.getName());
+                    } else if (!f.isDirectory() && SyncMetadata.META_FILE_NAME.equals(f.getName())) {
+                        cloudHasMeta = true;
                     }
                 }
                 logger.info("[NoteFileSync] 云端已有 {} 个笔记", cloudFolders.size());
@@ -104,10 +127,18 @@ public class NoteFileSync {
                 logger.warn("[NoteFileSync] 获取云端笔记列表失败，将上传所有本地笔记: {}", e.getMessage());
             }
 
+            // 分片笔记的冲突判定要对照云端逐文件 hash；元数据很小，每轮先拉一份（失败按缺失处理）
+            SyncMetadata cloudMeta = downloadCloudMeta();
+
             int uploadedCount = 0;
             int skippedCount = 0;
             int failedCount = 0;
             int conflictCount = 0;
+            int consecutiveFailures = 0;
+            int sinceProgressSave = 0;
+            long abortAfterFailures = Math.max(1,
+                    AppConfig.getInstance().getLong(ConfigKeys.SYNC_ABORT_AFTER_FAILURES));
+            long progressSaveEvery = AppConfig.getInstance().getLong(ConfigKeys.SYNC_PROGRESS_SAVE_EVERY);
             java.util.List<String> conflictList = new java.util.ArrayList<>();
 
             // 先统计需要上传的文件数
@@ -118,7 +149,7 @@ public class NoteFileSync {
                     String folderName = folderPath.getFileName().toString();
                     if (!isNoteFolderName(folderName)) continue;
                     
-                    if (shouldUpload(folderPath, lastSyncTime, syncMeta, cloudFolders)) {
+                    if (shouldUpload(folderPath, lastSyncTime, syncMeta, cloudFolders, uploadState)) {
                         toUpload.add(folderPath);
                     } else {
                         skippedCount++;
@@ -140,48 +171,81 @@ public class NoteFileSync {
             }
             
             for (int i = 0; i < toUpload.size(); i++) {
+                if (abortMessage != null) {
+                    overallOk = false;
+                    break;
+                }
                 Path folderPath = toUpload.get(i);
                 String folderName = folderPath.getFileName().toString();
                 System.out.print("  [" + (i + 1) + "/" + total + "] " + folderName + " ... ");
                 logger.info("[NoteFileSync] 上传进度: " + (i + 1) + "/" + total);
                 
                 // 上传前检查云端版本，防止覆盖更新的数据
-                if (checkUploadConflict(folderPath, folderName)) {
+                boolean skipUpload;
+                if (ShardedNoteStore.isSharded(folderPath)) {
+                    skipUpload = skipShardedUpload(folderPath, folderName, uploadState, cloudMeta);
+                } else if (cloudProvider.exists(folderName + "/" + NoteMeta.FILE_NAME)) {
+                    logger.warn("[NoteFileSync] 云端 {} 已是分片格式，本机还是 v1 单文件；请先在本机执行迁移，跳过上传", folderName);
+                    skipUpload = true;
+                } else {
+                    skipUpload = checkUploadConflict(folderPath, folderName);
+                }
+                if (skipUpload) {
                     conflictCount++;
                     conflictList.add(folderName);
-                    logger.warn("[NoteFileSync] 上传冲突（云端版本更高）: {}", folderName);
+                    logger.warn("[NoteFileSync] 上传冲突（云端版本更高或格式不一致）: {}", folderName);
                     continue; // 跳过上传
                 }
                 
-                if (uploadNoteFolder(folderPath)) {
+                if (uploadNoteFolder(folderPath, uploadState, !cloudFolders.contains(folderName))) {
                     uploadedCount++;
+                    consecutiveFailures = 0;
                     updateSyncMetadata(syncMeta, folderPath);
+                    // 中途退出也不能丢基线，否则下一轮会把已传的笔记全部重传
+                    if (progressSaveEvery > 0 && ++sinceProgressSave >= progressSaveEvery) {
+                        uploadState.save(notesDir);
+                        syncMeta.save(notesDir);
+                        sinceProgressSave = 0;
+                    }
                     logger.debug("上传成功: {}", folderName);
                 } else {
                     failedCount++;
                     overallOk = false;
+                    consecutiveFailures++;
                     logger.error("上传失败: {}", folderName);
+                    if (consecutiveFailures >= abortAfterFailures) {
+                        logger.warn("[NoteFileSync] 连续 {} 篇上传失败，疑似云端限流或网络异常，中止本轮；"
+                                + "剩余 {} 篇留给下次同步重试", consecutiveFailures, total - i - 1);
+                        break;
+                    }
                 }
+            }
+
+            // 格式高于本机支持时整轮停写：旧代码不能拿自己的格式覆盖新格式的云端
+            if (abortMessage != null) {
+                logger.error("[NoteFileSync] 同步中止: {}", abortMessage);
+                return false;
             }
 
             // 处理已删除的笔记：同步删除云端
             int deletedCount = syncDeletedNotesToCloud(notesDir, syncMeta);
 
             // 知识库配置（词表等）走独立通道，失败不影响笔记同步结果
-            if (!syncKbConfigToCloud()) {
+            if (!syncKbConfigToCloud(uploadState)) {
                 logger.warn("[NoteFileSync] 知识库配置上传未完成");
             }
 
             // 保存元数据：
             // - 无论整体是否成功，都保存已成功上传的条目，避免下次重复上传
-            // - 只有整体成功时才更新 lastSyncTime
-            if (overallOk) {
+            // - 只有整体成功且确有变更时才更新 lastSyncTime（时间戳一变 meta 就不一样了，
+            //   零变更轮次必须保持内容不变，下面的 hash 跳过才生效）
+            if (overallOk && uploadedCount + deletedCount > 0) {
                 syncMeta.setLastSyncTime(System.currentTimeMillis());
             }
             syncMeta.save(notesDir);
 
             // 上传 .sync_meta.json 到云端（用于跨设备版本比较）
-            boolean metaOk = uploadSyncMetaToCloud(syncMeta);
+            boolean metaOk = uploadSyncMetaToCloud(syncMeta, uploadState, cloudHasMeta);
             if (!metaOk) {
                 overallOk = false;
             }
@@ -195,12 +259,17 @@ public class NoteFileSync {
                 logger.warn("检测到版本冲突的笔记（云端版本更高，已跳过上传）: {}", conflictList);
             }
 
+            warnMigrationHints();
+
             return overallOk;
 
         } catch (Exception e) {
             logger.error("[NoteFileSync] 上传同步失败: " + e.getMessage());
             e.printStackTrace();
             return false;
+        } finally {
+            // 中途失败也要记住已传成功的文件，下一轮只补剩下的
+            uploadState.save(notesDir);
         }
     }
 
@@ -221,6 +290,17 @@ public class NoteFileSync {
                 if (!isNoteFolderName(folderName)) continue;
                 
                 // 检查该笔记是否被标记为已删除
+                Path metaFile = folderPath.resolve(NoteMeta.FILE_NAME);
+                if (Files.isRegularFile(metaFile)) {
+                    try {
+                        if (NoteMeta.read(metaFile).deleted) {
+                            toDelete.add(folderPath);
+                        }
+                    } catch (IOException e) {
+                        logger.warn("[NoteFileSync] 读取分片元数据失败: " + metaFile);
+                    }
+                    continue;
+                }
                 Path noteFile = folderPath.resolve("note.md");
                 if (Files.exists(noteFile)) {
                     try {
@@ -281,19 +361,25 @@ public class NoteFileSync {
      * 以 . 开头的是隐藏/元数据目录，以 _ 开头的是知识库内部数据（如 _kb 内容配置），
      * 两者都不参与笔记的上传、下载与删除。
      */
+    /**
+     * all 聚合退役为派生视图（{@link KbDirectory}）：云端残留的 all 不再下载回本地，
+     * 本地那份也不再上传，避免一个旧清单继续在设备之间来回覆盖。
+     */
     private static boolean isNoteFolderName(String name) {
-        return !name.startsWith(".") && !name.startsWith("_");
+        return !name.startsWith(".") && !name.startsWith("_")
+                && !KbDirectory.AGGREGATE_KEY.equals(name);
     }
 
     /**
      * 上传 notes/_kb 下的知识库配置（词表等）。
-     * 这些文件没有 note.md，也没有版本号，只能按修改时间比较，故走独立通道。
+     * 这些文件没有 note.md，也没有版本号，走独立通道，按内容 hash 判断是否变化。
      */
-    private boolean syncKbConfigToCloud() {
+    private boolean syncKbConfigToCloud(SyncUploadState state) {
         Path kbDir = fileStorage.getNotesDir().resolve(Taxonomy.KB_DIR);
         if (!Files.isDirectory(kbDir)) {
             return true;
         }
+        boolean fileCompare = AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_FILE_COMPARE_ENABLED);
         try {
             Map<String, Long> cloudTimes = cloudKbFileTimes();
             List<Path> files;
@@ -304,17 +390,46 @@ public class NoteFileSync {
             boolean ok = true;
             for (Path file : files) {
                 String relative = kbDir.relativize(file).toString().replace("\\", "/");
-                Long cloudTime = cloudTimes.get(relative);
-                long localTime = Files.getLastModifiedTime(file).toMillis();
-                if (cloudTime != null && localTime <= cloudTime + MTIME_TOLERANCE_MS) {
+                if (isLocalOnlyKbEntry(relative)) {
                     continue;
                 }
+                String stateKey = Taxonomy.KB_DIR + "/" + relative;
+                String remotePath = stateKey;
+                Long cloudTime = cloudTimes.get(relative);
+                long localTime = Files.getLastModifiedTime(file).toMillis();
+                long size = Files.size(file);
+
+                byte[] data = null;
+                String hash = null;
+                if (fileCompare) {
+                    // 配置很小，每轮直接按内容 hash 判断：WebDAV 返回的修改时间不可靠，
+                    // 之前就因为它每轮都重传一次 taxonomy.yaml
+                    data = Files.readAllBytes(file);
+                    hash = SyncUploadState.sha256(data);
+                    SyncUploadState.FileState st = state.getFile(stateKey);
+                    if (cloudTime != null && st != null && hash.equals(st.hash)) {
+                        state.recordFile(stateKey, size, localTime, hash);
+                        continue;
+                    }
+                    // 升级后首次运行没有本地记录：云端不比本地旧，说明上次已传过，记下即可
+                    if (cloudTime != null && st == null && localTime <= cloudTime + MTIME_TOLERANCE_MS) {
+                        state.recordFile(stateKey, size, localTime, hash);
+                        continue;
+                    }
+                } else if (cloudTime != null && localTime <= cloudTime + MTIME_TOLERANCE_MS) {
+                    continue;
+                }
+
                 if (!dirCreated) {
                     cloudProvider.createDirectory(Taxonomy.KB_DIR);
                     dirCreated = true;
                 }
-                String remotePath = Taxonomy.KB_DIR + "/" + relative;
-                if (cloudProvider.upload(remotePath, Files.readAllBytes(file))) {
+                byte[] payload = (data != null) ? data : Files.readAllBytes(file);
+                if (cloudProvider.upload(remotePath, payload)) {
+                    if (fileCompare) {
+                        state.recordFile(stateKey, size, localTime,
+                                hash != null ? hash : SyncUploadState.sha256(payload));
+                    }
                     logger.info("[NoteFileSync] 已上传知识库配置: {}", remotePath);
                 } else {
                     logger.error("[NoteFileSync] 上传知识库配置失败: {}", remotePath);
@@ -330,25 +445,57 @@ public class NoteFileSync {
 
     /** 下载云端 notes/_kb 配置，本地更新的不动。 */
     private boolean syncKbConfigFromCloud() {
-        Path kbDir = fileStorage.getNotesDir().resolve(Taxonomy.KB_DIR);
+        Path notesDir = fileStorage.getNotesDir();
+        Path kbDir = notesDir.resolve(Taxonomy.KB_DIR);
+        boolean fileCompare = AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_FILE_COMPARE_ENABLED);
+        SyncUploadState state = fileCompare ? SyncUploadState.load(notesDir) : null;
+        boolean stateChanged = false;
         try {
             for (CloudFileInfo info : cloudProvider.listFilesRecursive(Taxonomy.KB_DIR)) {
                 if (info.isDirectory()) {
                     continue;
                 }
                 String relative = info.getPath().substring(Taxonomy.KB_DIR.length() + 1);
+                if (isLocalOnlyKbEntry(relative)) {
+                    continue;
+                }
                 Path local = kbDir.resolve(relative);
                 if (Files.exists(local)
                         && Files.getLastModifiedTime(local).toMillis() + MTIME_TOLERANCE_MS >= info.getLastModified()) {
                     continue;
                 }
                 downloadFile(info.getPath(), local);
+                if (state != null) {
+                    // 刚下载的就是云端那份，记下来，下一轮上传不必再传回去
+                    byte[] data = Files.readAllBytes(local);
+                    state.recordFile(info.getPath(), data.length,
+                            Files.getLastModifiedTime(local).toMillis(), SyncUploadState.sha256(data));
+                    stateChanged = true;
+                }
             }
             return true;
         } catch (Exception e) {
             logger.error("[NoteFileSync] 下载知识库配置失败: {}", e.getMessage());
             return false;
+        } finally {
+            if (stateChanged) {
+                state.save(notesDir);
+            }
         }
+    }
+
+    /**
+     * _kb 下只属于本机的派生内容，不参与云同步。
+     *
+     * health/ 是知识库健康报告：每天重生成、只反映本机块目录与索引状态，
+     * 传上去会和另一台设备的版本互相覆盖，还会把本机治理细节带到云端。
+     */
+    private static boolean isLocalOnlyKbEntry(String relative) {
+        String path = relative.replace("\\", "/");
+        // format.yaml 是本机存储迁移状态，同步过去会让另一台没迁移的设备悄悄改写作格式
+        return path.equals(StorageFormat.FORMAT_FILE)
+                || path.equals(com.gt.kb.govern.KbHealthReport.DIR)
+                || path.startsWith(com.gt.kb.govern.KbHealthReport.DIR + "/");
     }
 
     /** 云端 _kb 文件修改时间，key 为相对 _kb 的路径；目录不存在时返回空表。 */
@@ -433,11 +580,14 @@ public class NoteFileSync {
         updateStatus(statusCallback, "正在检查云端文件...");
         logger.info("[NoteFileSync] 开始从云端下载同步...");
         long startTime = System.currentTimeMillis();
+        abortMessage = null;
+        migrationHints.set(0);
 
         try {
             Path notesDir = fileStorage.getNotesDir();
             SyncMetadata localMeta = SyncMetadata.load(notesDir);
             boolean metaChanged = normalizeSyncMeta(localMeta);
+            SyncUploadState downloadState = SyncUploadState.load(notesDir);
 
             // 词表先落地，后续分类与治理才有依据
             if (!syncKbConfigFromCloud()) {
@@ -557,6 +707,8 @@ public class NoteFileSync {
                 // 批量更新同步元数据
                 for (DownloadTask task : completedTasks) {
                     updateSyncMetadataFromCloud(localMeta, task.folderName, task.cloudInfo);
+                    // 刚下载的文件就是云端那份：登记成上传基线，别让下一轮上传再传回去
+                    recordFolderState(downloadState, task.localFolder);
                 }
             }
 
@@ -590,17 +742,32 @@ public class NoteFileSync {
                 logger.info("[NoteFileSync] 本次同步触发向量索引: {} 条", triggered);
             }
 
-            // 更新同步时间并保存
-            localMeta.setLastSyncTime(System.currentTimeMillis());
+            // 更新同步时间并保存；没有下载时保持内容不变，
+            // 免得下一轮上传把一模一样的 meta 再传一次
+            if (downloadedCount.get() > 0) {
+                localMeta.setLastSyncTime(System.currentTimeMillis());
+            }
             localMeta.save(notesDir);
+            if (downloadedCount.get() > 0) {
+                downloadState.save(notesDir);
+            }
 
             // 如果有下载，同时更新云端的 .sync_meta.json
             if (downloadedCount.get() > 0) {
-                uploadSyncMetaToCloud(localMeta);
+                SyncUploadState uploadState = SyncUploadState.load(notesDir);
+                uploadSyncMetaToCloud(localMeta, uploadState, true);
+                uploadState.save(notesDir);
             }
 
             long elapsed = System.currentTimeMillis() - startTime;
             logger.info("[NoteFileSync] 下载同步完成: 成功 " + downloadedCount.get() + " 个, 失败 " + failedCount.get() + " 个, 跳过 " + skippedCount.get() + " 个, 耗时 " + elapsed + "ms");
+
+            warnMigrationHints();
+            if (abortMessage != null) {
+                logger.error("[NoteFileSync] 同步中止: {}", abortMessage);
+                updateStatus(statusCallback, "同步中止：云端格式高于本机支持，请升级客户端");
+                return false;
+            }
 
             updateStatus(statusCallback, "云同步完成");
             return true;
@@ -750,17 +917,21 @@ public class NoteFileSync {
      * @param syncMeta 同步元数据
      * @param cloudFolders 云端已存在的笔记文件夹名称集合
      */
-    private boolean shouldUpload(Path folderPath, long lastSyncTime, SyncMetadata syncMeta, Set<String> cloudFolders) {
+    private boolean shouldUpload(Path folderPath, long lastSyncTime, SyncMetadata syncMeta,
+            Set<String> cloudFolders, SyncUploadState uploadState) {
         try {
+            boolean sharded = ShardedNoteStore.isSharded(folderPath);
             Path noteFile = folderPath.resolve("note.md");
-            if (!Files.exists(noteFile)) {
+            if (!sharded && !Files.exists(noteFile)) {
                 return false;
             }
 
             // 检查元数据中是否有记录
-            // 纯 key 目录，relativePath 直接使用目录名（key）
+            // 纯 key 目录，relativePath 直接使用目录名（key）；v2 以 _meta.yaml 为入口
             String relativePath = folderPath.getFileName().toString();
-            SyncMetadata.FileMetadata fm = syncMeta.getFiles().get(relativePath);
+            String entryKey = sharded ? relativePath + "/" + NoteMeta.FILE_NAME : relativePath;
+            Path entryFile = sharded ? folderPath.resolve(NoteMeta.FILE_NAME) : noteFile;
+            SyncMetadata.FileMetadata fm = syncMeta.getFiles().get(entryKey);
 
             // 检查云端是否存在该笔记
             // 如果云端不存在，即使本地元数据有记录也需要上传（可能是之前上传失败或云端被误删）
@@ -775,16 +946,30 @@ public class NoteFileSync {
                 return true;
             }
 
-            long fileModified = Files.getLastModifiedTime(noteFile).toMillis();
-            long fileSize = Files.size(noteFile);
+            long fileModified = Files.getLastModifiedTime(entryFile).toMillis();
+            long fileSize = Files.size(entryFile);
 
             // 元数据自愈：如果历史 size/mtime 为 0，则用当前实际值修复，避免全量上传
             if (fm.lastModified == 0 || fm.size == 0) {
                 logger.warn("[NoteFileSync] 元数据自愈，强制上传: {} (旧: size={}, mtime={})", relativePath, fm.size, fm.lastModified);
                 fm.lastModified = fileModified;
                 fm.size = fileSize;
-                syncMeta.updateFile(relativePath, fileModified, fileSize, "");
+                syncMeta.updateFile(entryKey, fileModified, fileSize, "");
                 return true; // 修复后强制本次上传，确保云端同步
+            }
+
+            // 分片笔记按内容判定：元数据只在版本/字段变化时改内容，块级编辑可能只动分片
+            if (sharded && AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_FILE_COMPARE_ENABLED)) {
+                String metaHash = SyncUploadState.sha256(Files.readAllBytes(entryFile));
+                if (fm.hash == null || fm.hash.isEmpty() || !metaHash.equals(fm.hash)) {
+                    logger.info("[NoteFileSync] 分片元数据有变化: " + relativePath);
+                    return true;
+                }
+                if (folderHasUnsyncedFiles(folderPath, relativePath, uploadState)) {
+                    logger.info("[NoteFileSync] 分片或附件未上传: " + relativePath);
+                    return true;
+                }
+                return false;
             }
 
             // 比较文件修改时间和大小与 SyncMetadata 中记录的值
@@ -833,6 +1018,12 @@ public class NoteFileSync {
             return true;
         }
 
+        // 云端是分片格式：以 _meta.yaml 的版本记录判断，和 v1 note.md 的记录互不相干
+        SyncMetadata.FileMetadata cloudV2 = cloudMeta.getFiles().get(folderName + "/" + NoteMeta.FILE_NAME);
+        if (cloudV2 != null && cloudV2.version > 0) {
+            return shouldDownloadSharded(folderName, localFolder, localMeta, cloudV2.version);
+        }
+
         // 获取云端版本号
         SyncMetadata.FileMetadata cloudFm = cloudMeta.getFiles().get(folderName);
         if (cloudFm == null) {
@@ -870,6 +1061,36 @@ public class NoteFileSync {
         return false;
     }
 
+    /** 云端分片笔记的版本比较：本机还是 v1 时只提示迁移，不动本地文件。 */
+    private boolean shouldDownloadSharded(String folderName, Path localFolder,
+            SyncMetadata localMeta, int cloudVersion) {
+        if (!ShardedNoteStore.isSharded(localFolder)) {
+            if (Files.isRegularFile(localFolder.resolve("note.md"))) {
+                migrationHints.incrementAndGet();
+                logger.warn("[NoteFileSync] 云端 {} 是分片格式，本机还是 v1 单文件；跳过下载，请先在本机执行迁移", folderName);
+                return false;
+            }
+            // 本地目录里没有 note.md 也没有元数据：按新笔记下载
+            return true;
+        }
+        int localVersion = 0;
+        NoteMeta meta = readLocalMeta(localFolder);
+        if (meta != null) {
+            localVersion = meta.version;
+        } else {
+            SyncMetadata.FileMetadata fm = localMeta.getFiles().get(folderName + "/" + NoteMeta.FILE_NAME);
+            if (fm != null) {
+                localVersion = fm.version;
+            }
+        }
+        if (cloudVersion > localVersion) {
+            logger.info("[NoteFileSync] 云端分片版本更高: " + folderName
+                    + " (本地 v" + localVersion + " < 云端 v" + cloudVersion + ")");
+            return true;
+        }
+        return false;
+    }
+
     /**
      * 判断是否需要下载（传统模式，需要调用 API）
      */
@@ -880,6 +1101,33 @@ public class NoteFileSync {
         if (!Files.exists(localFolder)) {
             logger.info("[NoteFileSync] 新笔记（本地不存在）: " + folderName);
             return true;
+        }
+
+        // 分片目录与 v1 单文件不互相覆盖，版本判定只在同一格式内做
+        boolean remoteSharded = cloudProvider.exists(folderName + "/" + NoteMeta.FILE_NAME);
+        boolean localSharded = ShardedNoteStore.isSharded(localFolder);
+        if (remoteSharded) {
+            if (!localSharded && Files.isRegularFile(localFolder.resolve("note.md"))) {
+                migrationHints.incrementAndGet();
+                logger.warn("[NoteFileSync] 云端 {} 是分片格式，本机还是 v1 单文件；跳过下载，请先在本机执行迁移", folderName);
+                return false;
+            }
+            NoteMeta remoteMeta = downloadCloudNoteMeta(folderName);
+            if (remoteMeta == null) {
+                return false;
+            }
+            NoteMeta localMeta = readLocalMeta(localFolder);
+            int localVersion = localMeta == null ? 0 : localMeta.version;
+            if (remoteMeta.version > localVersion) {
+                logger.info("[NoteFileSync] 云端分片版本更高: " + folderName
+                        + " (本地 v" + localVersion + " < 云端 v" + remoteMeta.version + ")");
+                return true;
+            }
+            return false;
+        }
+        if (localSharded) {
+            logger.warn("[NoteFileSync] 本机 {} 已迁移为分片格式，云端还是 v1 单文件；跳过下载，等待本机上传", folderName);
+            return false;
         }
 
         try {
@@ -1021,27 +1269,48 @@ public class NoteFileSync {
     /**
      * 上传笔记文件夹
      */
-    private boolean uploadNoteFolder(Path folderPath) {
+    private boolean uploadNoteFolder(Path folderPath, SyncUploadState state, boolean force) {
         String folderName = folderPath.getFileName().toString();
+        if (ShardedNoteStore.isSharded(folderPath)) {
+            return uploadShardedNoteFolder(folderPath, state, force);
+        }
         logger.info("[NoteFileSync] 上传文件夹: " + folderName);
+        boolean fileCompare = AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_FILE_COMPARE_ENABLED);
 
         try {
             // 确保云端目录存在
             cloudProvider.createDirectory(folderName);
 
-            // 上传文件夹中的所有文件
+            // 上传文件夹中的所有文件，按文件记录的状态跳过没变的（assets 不再整篇重传）
             try (Stream<Path> files = Files.walk(folderPath)) {
                 List<Path> fileList = files.filter(Files::isRegularFile).collect(Collectors.toList());
 
                 for (Path file : fileList) {
-                    String relativePath = folderPath.relativize(file).toString().replace("\\", "/");
-                    String remotePath = folderName + "/" + relativePath;
+                    String remotePath = folderName + "/"
+                            + folderPath.relativize(file).toString().replace("\\", "/");
+                    long size = Files.size(file);
+                    long mtime = Files.getLastModifiedTime(file).toMillis();
+                    SyncUploadState.FileState st = fileCompare ? state.getFile(remotePath) : null;
+
+                    // 大小和修改时间都没变，内容不会变；云端目录缺失（force）时除外
+                    if (!force && st != null && st.size == size && st.mtime == mtime) {
+                        continue;
+                    }
 
                     byte[] data = Files.readAllBytes(file);
-                    
+                    String hash = SyncUploadState.sha256(data);
+                    if (!force && st != null && hash.equals(st.hash)) {
+                        // 只是时间戳被动过，内容没变
+                        state.recordFile(remotePath, size, mtime, hash);
+                        continue;
+                    }
+
                     if (!cloudProvider.upload(remotePath, data)) {
                         logger.error("[NoteFileSync] 上传失败: {}", remotePath);
                         return false;
+                    }
+                    if (fileCompare) {
+                        state.recordFile(remotePath, size, mtime, hash);
                     }
                 }
             }
@@ -1064,6 +1333,15 @@ public class NoteFileSync {
         logger.info("[NoteFileSync] 下载文件夹: " + folderName);
 
         try {
+            boolean remoteSharded = cloudProvider.exists(folderName + "/" + NoteMeta.FILE_NAME);
+            if (remoteSharded) {
+                return downloadShardedNote(folderName, localFolder);
+            }
+            if (ShardedNoteStore.isSharded(localFolder)) {
+                logger.warn("[NoteFileSync] 本机 {} 已是分片格式，云端还是 v1；跳过，不用单文件覆盖分片目录", folderName);
+                return false;
+            }
+
             // 确保本地目录存在
             if (!Files.exists(localFolder)) {
                 Files.createDirectories(localFolder);
@@ -1084,14 +1362,14 @@ public class NoteFileSync {
                     List<CloudFileInfo> subFiles = cloudProvider.listFiles(folderName + "/" + subDirName);
                     for (CloudFileInfo subFile : subFiles) {
                         if (!subFile.isDirectory()) {
-                            downloadFile(folderName + "/" + subDirName + "/" + subFile.getName(),
-                                    localSubDir.resolve(subFile.getName()));
+                            downloadFileIfNewer(folderName + "/" + subDirName + "/" + subFile.getName(),
+                                    localSubDir.resolve(subFile.getName()), subFile);
                         }
                     }
                 } else {
                     // 下载文件
-                    downloadFile(folderName + "/" + cloudFile.getName(),
-                            localFolder.resolve(cloudFile.getName()));
+                    downloadFileIfNewer(folderName + "/" + cloudFile.getName(),
+                            localFolder.resolve(cloudFile.getName()), cloudFile);
                 }
             }
 
@@ -1101,6 +1379,19 @@ public class NoteFileSync {
             logger.error("[NoteFileSync] 下载文件夹失败: " + e.getMessage());
             return false;
         }
+    }
+
+    /** 本地已存在且大小、时间与云端一致时不重复下载 */
+    private void downloadFileIfNewer(String remotePath, Path localPath, CloudFileInfo cloudInfo) throws IOException {
+        if (Files.exists(localPath) && cloudInfo.getSize() > 0) {
+            long localSize = Files.size(localPath);
+            long localMtime = Files.getLastModifiedTime(localPath).toMillis();
+            if (localSize == cloudInfo.getSize()
+                    && localMtime + MTIME_TOLERANCE_MS >= cloudInfo.getLastModified()) {
+                return;
+            }
+        }
+        downloadFile(remotePath, localPath);
     }
 
 
@@ -1127,10 +1418,562 @@ public class NoteFileSync {
         }
     }
 
+    // ==================== 分片笔记（v2）同步 ====================
+
+    /**
+     * 下载一篇分片笔记。
+     *
+     * 顺序固定为「分片先全部读进内存 → 本地合并/落盘 → 元数据最后写 → 清理旧分片」：
+     * 缺任何一片都不落盘，不会让本地出现半篇正文；冲突副本是同步产物，不参与清理。
+     */
+    private boolean downloadShardedNote(String folderName, Path localFolder) {
+        try {
+            byte[] metaData = cloudProvider.download(folderName + "/" + NoteMeta.FILE_NAME);
+            if (metaData == null || metaData.length == 0) {
+                logger.error("[NoteFileSync] 云端分片元数据缺失: {}", folderName);
+                return false;
+            }
+            NoteMeta remoteMeta = NoteMeta.parse(new String(metaData, StandardCharsets.UTF_8));
+            if (remoteMeta.format > StorageFormat.SUPPORTED_MAX) {
+                abortMessage = "云端笔记 " + folderName + " 为格式 " + remoteMeta.format
+                        + "，高于本机支持的上限 " + StorageFormat.SUPPORTED_MAX + "，请升级客户端后再同步";
+                logger.error("[NoteFileSync] {}", abortMessage);
+                return false;
+            }
+            boolean localSharded = ShardedNoteStore.isSharded(localFolder);
+            if (!localSharded && Files.isRegularFile(localFolder.resolve("note.md"))) {
+                migrationHints.incrementAndGet();
+                logger.warn("[NoteFileSync] 云端 {} 是分片格式，本机是 v1 单文件，跳过下载；请先在本机执行迁移", folderName);
+                return false;
+            }
+
+            // 分片先全部读进内存：缺一片就不落盘，避免本地出现半篇正文
+            Map<String, byte[]> shardData = new LinkedHashMap<>();
+            StringBuilder remoteBody = new StringBuilder();
+            for (String shard : remoteMeta.shards) {
+                byte[] data = cloudProvider.download(folderName + "/" + shard + ".md");
+                if (data == null) {
+                    logger.error("[NoteFileSync] 云端分片缺失: {}/{}", folderName, shard);
+                    return false;
+                }
+                shardData.put(shard, data);
+                remoteBody.append(new String(data, StandardCharsets.UTF_8));
+            }
+
+            NoteDto remoteNote = remoteMeta.toDto();
+            remoteNote.bodyMd = remoteBody.toString();
+            remoteNote.folderPath = localFolder.toString();
+
+            if (localSharded) {
+                NoteDto localNote = fileStorage.loadFromFile(localFolder);
+                NoteMeta localMeta = readLocalMeta(localFolder);
+                if (localNote == null || localMeta == null) {
+                    logger.error("[NoteFileSync] 本机分片笔记读取失败，保留现场跳过下载: {}", folderName);
+                    return false;
+                }
+                if (!remoteNote.bodyMd.equals(localNote.bodyMd) && !remoteNote.bodyMd.isBlank()) {
+                    mergeAndSave(localFolder, localNote, localMeta, remoteNote, remoteMeta);
+                    return true;
+                }
+            }
+
+            Files.createDirectories(localFolder);
+            for (Map.Entry<String, byte[]> e : shardData.entrySet()) {
+                writeBytes(localFolder.resolve(e.getKey() + ".md"), e.getValue());
+            }
+            // 元数据原样落盘：别的版本写入的未知字段不丢
+            writeBytes(localFolder.resolve(NoteMeta.FILE_NAME), metaData);
+            // 行号缓存属于本机派生数据，分片一换就失效
+            Files.deleteIfExists(localFolder.resolve(ShardManifest.FILE_NAME));
+            deleteLocalStaleShards(localFolder, remoteMeta);
+            downloadShardedAssets(folderName, localFolder);
+            return true;
+        } catch (Exception e) {
+            logger.error("[NoteFileSync] 下载分片笔记失败: {} - {}", folderName, e.getMessage(), e);
+            return false;
+        }
+    }
+
+    /** 两端正文不同：按块 ID 合并，败者落成本机冲突副本，合并结果带新版本号保存。 */
+    private void mergeAndSave(Path localFolder, NoteDto localNote, NoteMeta localMeta,
+            NoteDto remoteNote, NoteMeta remoteMeta) {
+        BlockMerge.Result result = BlockMerge.merge(localNote, localMeta, remoteNote, remoteMeta);
+        writeConflictCopies(localFolder, localMeta, result.conflicts());
+        NoteDto merged = result.merged() && remoteNote.updatedAt >= localNote.updatedAt ? remoteNote : localNote;
+        merged.bodyMd = result.body();
+        merged.version = Math.max(localMeta.version, remoteMeta.version) + 1;
+        merged.updatedAt = System.currentTimeMillis();
+        merged.folderPath = localFolder.toString();
+        if (merged.key == null || merged.key.isEmpty()) {
+            merged.key = localFolder.getFileName().toString();
+        }
+        fileStorage.getShardStore().save(merged, localFolder);
+        logger.info("[NoteFileSync] 分片笔记已块级合并: {} 冲突块={} 版本=v{}",
+                merged.key, result.conflicts().size(), merged.version);
+    }
+
+    /** 删除本地清单外的旧分片与 v1 note.md；冲突副本不是分片，保留。 */
+    private void deleteLocalStaleShards(Path localFolder, NoteMeta meta) throws IOException {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(localFolder, "*.md")) {
+            for (Path file : stream) {
+                if (!Files.isRegularFile(file)) {
+                    continue;
+                }
+                String name = file.getFileName().toString();
+                String base = name.substring(0, name.length() - 3);
+                if (!meta.shards.contains(base) && !ShardedNoteStore.isConflictFile(name)) {
+                    Files.deleteIfExists(file);
+                }
+            }
+        }
+    }
+
+    private void downloadShardedAssets(String folderName, Path localFolder) {
+        try {
+            List<CloudFileInfo> assets = cloudProvider.listFiles(folderName + "/assets");
+            for (CloudFileInfo info : assets) {
+                if (info.isDirectory()) {
+                    continue;
+                }
+                downloadFileIfNewer(folderName + "/assets/" + info.getName(),
+                        localFolder.resolve("assets").resolve(info.getName()), info);
+            }
+        } catch (Exception e) {
+            logger.warn("[NoteFileSync] 下载分片笔记附件失败: {} - {}", folderName, e.getMessage());
+        }
+    }
+
+    /**
+     * 上传分片笔记：分片 → 其它附件 → _meta.yaml 最后，再删云端清单外的旧分片。
+     * 顺序保证任何时刻云端元数据列出的分片都是完整的一批。
+     */
+    private boolean uploadShardedNoteFolder(Path folderPath, SyncUploadState state, boolean force) {
+        String folderName = folderPath.getFileName().toString();
+        NoteMeta meta = readLocalMeta(folderPath);
+        if (meta == null) {
+            logger.error("[NoteFileSync] 本机分片元数据缺失或损坏，跳过上传: {}", folderName);
+            return false;
+        }
+        if (meta.format > StorageFormat.SUPPORTED_MAX) {
+            abortMessage = "本机笔记 " + folderName + " 格式高于本机支持的上限: " + meta.format;
+            return false;
+        }
+        logger.info("[NoteFileSync] 上传分片笔记: {} 分片={}", folderName, meta.shards.size());
+        try {
+            cloudProvider.createDirectory(folderName);
+            for (String shard : meta.shards) {
+                Path file = folderPath.resolve(shard + ".md");
+                if (!Files.isRegularFile(file)) {
+                    logger.error("[NoteFileSync] 本机分片缺失，不能上传半篇正文: {}/{}", folderName, shard);
+                    return false;
+                }
+                if (!uploadFileIfChanged(file, folderName + "/" + shard + ".md", state, force)) {
+                    return false;
+                }
+            }
+            try (Stream<Path> files = Files.walk(folderPath)) {
+                for (Path file : files.filter(Files::isRegularFile).toList()) {
+                    String relative = folderPath.relativize(file).toString().replace("\\", "/");
+                    if (relative.equals(NoteMeta.FILE_NAME) || relative.equals(ShardManifest.FILE_NAME)) {
+                        continue;
+                    }
+                    // 顶层 .md：分片、残留 note.md、冲突副本都不上传
+                    if (!relative.contains("/") && relative.endsWith(".md")) {
+                        continue;
+                    }
+                    if (ShardedNoteStore.isConflictFile(file.getFileName().toString())) {
+                        continue;
+                    }
+                    if (!uploadFileIfChanged(file, folderName + "/" + relative, state, force)) {
+                        return false;
+                    }
+                }
+            }
+            if (!uploadFileIfChanged(folderPath.resolve(NoteMeta.FILE_NAME),
+                    folderName + "/" + NoteMeta.FILE_NAME, state, force)) {
+                return false;
+            }
+            deleteCloudStaleShards(folderName, meta);
+            return true;
+        } catch (IOException e) {
+            logger.error("[NoteFileSync] 上传分片笔记失败: {} - {}", folderName, e.getMessage(), e);
+            return false;
+        }
+    }
+
+    /** 云端清单外的旧分片与 v1 note.md 删掉；冲突副本不动。 */
+    private void deleteCloudStaleShards(String folderName, NoteMeta meta) {
+        try {
+            for (CloudFileInfo info : cloudProvider.listFiles(folderName)) {
+                if (info.isDirectory()) {
+                    continue;
+                }
+                String name = info.getName();
+                if (!name.endsWith(".md") || ShardedNoteStore.isConflictFile(name)) {
+                    continue;
+                }
+                String base = name.substring(0, name.length() - 3);
+                boolean shardLike = base.equals("note") || base.matches("\\d{4}(-\\d+)?");
+                if (shardLike && !meta.shards.contains(base)) {
+                    if (cloudProvider.delete(folderName + "/" + name)) {
+                        logger.info("[NoteFileSync] 已删除云端过期文件: {}/{}", folderName, name);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("[NoteFileSync] 清理云端旧分片失败: {} - {}", folderName, e.getMessage());
+        }
+    }
+
+    /** 分片或附件与「已上传/已下载」记录对不上就视为有变化。 */
+    private boolean folderHasUnsyncedFiles(Path folderPath, String folderName, SyncUploadState uploadState) {
+        NoteMeta meta = readLocalMeta(folderPath);
+        if (meta == null) {
+            return true;
+        }
+        try {
+            for (String shard : meta.shards) {
+                Path file = folderPath.resolve(shard + ".md");
+                if (!Files.isRegularFile(file)
+                        || !fileMatchesState(file, folderName + "/" + shard + ".md", uploadState)) {
+                    return true;
+                }
+            }
+            Path assets = folderPath.resolve("assets");
+            if (Files.isDirectory(assets)) {
+                try (DirectoryStream<Path> stream = Files.newDirectoryStream(assets)) {
+                    for (Path file : stream) {
+                        if (!Files.isRegularFile(file)) {
+                            continue;
+                        }
+                        if (!fileMatchesState(file, folderName + "/assets/" + file.getFileName(), uploadState)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    private boolean fileMatchesState(Path file, String remotePath, SyncUploadState state) throws IOException {
+        SyncUploadState.FileState st = state.getFile(remotePath);
+        if (st == null) {
+            return false;
+        }
+        long size = Files.size(file);
+        long mtime = Files.getLastModifiedTime(file).toMillis();
+        if (st.size == size && st.mtime == mtime) {
+            return true;
+        }
+        // 时间戳被碰过但内容没变：刷新记录，下一轮不必再比
+        byte[] data = Files.readAllBytes(file);
+        String hash = SyncUploadState.sha256(data);
+        if (hash.equals(st.hash)) {
+            state.recordFile(remotePath, size, mtime, hash);
+            return true;
+        }
+        return false;
+    }
+
+    /** 把文件夹里已落盘的文件登记到上传基线（下载完成后调用）。 */
+    private void recordFolderState(SyncUploadState state, Path folder) {
+        if (folder == null || !Files.isDirectory(folder)) {
+            return;
+        }
+        String folderName = folder.getFileName().toString();
+        try (Stream<Path> files = Files.walk(folder)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String name = file.getFileName().toString();
+                if (name.equals(ShardManifest.FILE_NAME) || ShardedNoteStore.isConflictFile(name)) {
+                    continue;
+                }
+                String relative = folder.relativize(file).toString().replace("\\", "/");
+                byte[] data = Files.readAllBytes(file);
+                state.recordFile(folderName + "/" + relative, data.length,
+                        Files.getLastModifiedTime(file).toMillis(), SyncUploadState.sha256(data));
+            }
+        } catch (IOException e) {
+            logger.warn("[NoteFileSync] 记录下载文件状态失败: {} - {}", folderName, e.getMessage());
+        }
+    }
+
+    /** 按文件上传：大小+修改时间一致直接跳过，否则比内容 hash；只有内容变了才 PUT。 */
+    private boolean uploadFileIfChanged(Path file, String remotePath,
+            SyncUploadState state, boolean force) throws IOException {
+        boolean fileCompare = AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_FILE_COMPARE_ENABLED);
+        long size = Files.size(file);
+        long mtime = Files.getLastModifiedTime(file).toMillis();
+        SyncUploadState.FileState st = fileCompare ? state.getFile(remotePath) : null;
+        if (!force && st != null && st.size == size && st.mtime == mtime) {
+            return true;
+        }
+        byte[] data = Files.readAllBytes(file);
+        String hash = SyncUploadState.sha256(data);
+        if (!force && st != null && hash.equals(st.hash)) {
+            state.recordFile(remotePath, size, mtime, hash);
+            return true;
+        }
+        if (!cloudProvider.upload(remotePath, data)) {
+            logger.error("[NoteFileSync] 上传失败: {}", remotePath);
+            return false;
+        }
+        if (fileCompare) {
+            state.recordFile(remotePath, size, mtime, hash);
+        }
+        return true;
+    }
+
+    /**
+     * 分片笔记上传前的冲突判定。
+     *
+     * 版本更高的一侧先落地；版本相同但分片 hash 与云端记录不一致，说明两端都改过，
+     * 先在本机合并再上传，避免整篇互相覆盖。
+     *
+     * @return true 表示本轮跳过上传（云端更高或已在本机合并）
+     */
+    private boolean skipShardedUpload(Path folderPath, String folderName,
+            SyncUploadState uploadState, SyncMetadata cloudMeta) {
+        NoteMeta local = readLocalMeta(folderPath);
+        if (local == null) {
+            logger.error("[NoteFileSync] 本机分片元数据缺失或损坏，跳过上传: {}", folderName);
+            return true;
+        }
+        try {
+            byte[] cloudData = cloudProvider.download(folderName + "/" + NoteMeta.FILE_NAME);
+            if (cloudData == null) {
+                // 云端还没有分片元数据：可能是不存在，也可能还是 v1 单文件
+                byte[] cloudNote = cloudProvider.download(folderName + "/note.md");
+                if (cloudNote == null) {
+                    return false; // 云端为空，正常上传
+                }
+                int cloudVersion = parseVersion(new String(cloudNote, StandardCharsets.UTF_8));
+                if (cloudVersion > local.version) {
+                    logger.warn("[NoteFileSync] 云端 v1 笔记版本更高: {} (本地 v{} < 云端 v{})",
+                            folderName, local.version, cloudVersion);
+                    return true;
+                }
+                return false; // 上传会写 _meta.yaml 并清掉云端 note.md
+            }
+            NoteMeta cloud = NoteMeta.parse(new String(cloudData, StandardCharsets.UTF_8));
+            if (cloud.format > StorageFormat.SUPPORTED_MAX) {
+                abortMessage = "云端笔记 " + folderName + " 为格式 " + cloud.format
+                        + "，高于本机支持的上限 " + StorageFormat.SUPPORTED_MAX + "，请升级客户端后再同步";
+                logger.error("[NoteFileSync] {}", abortMessage);
+                return true;
+            }
+            if (cloud.version > local.version) {
+                logger.warn("[NoteFileSync] 云端分片版本更高: {} (本地 v{} < 云端 v{})，等待下载合并",
+                        folderName, local.version, cloud.version);
+                return true;
+            }
+            if (cloud.version == local.version
+                    && shardContentDiverged(folderName, folderPath, local, cloudMeta, uploadState)) {
+                logger.warn("[NoteFileSync] 两端各自修改了不同分片: {}，先在本机做块级合并", folderName);
+                downloadShardedNote(folderName, folderPath);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            logger.error("[NoteFileSync] 检查分片上传冲突失败: {} - {}", folderName, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 版本号相同但内容可能不同：用本机上次同步的基线 hash 做三方比较，
+     * 区分「只有本机改了」「只有云端改了」「两端都改了」。
+     * 只有本机改是正常上传；云端改过（或判断不了）才拉回来合并。
+     */
+    private boolean shardContentDiverged(String folderName, Path folderPath, NoteMeta local,
+            SyncMetadata cloudMeta, SyncUploadState uploadState) {
+        if (cloudMeta == null) {
+            return false;
+        }
+        Map<String, SyncMetadata.FileMetadata> files = cloudMeta.getFiles();
+        Set<String> names = new LinkedHashSet<>();
+        for (String shard : local.shards) {
+            names.add(shard + ".md");
+        }
+        String prefix = folderName + "/";
+        for (String path : files.keySet()) {
+            if (path.startsWith(prefix)) {
+                String name = path.substring(prefix.length());
+                if (name.matches("\\d{4}(-\\d+)?.md")) {
+                    names.add(name);
+                }
+            }
+        }
+        for (String name : names) {
+            SyncMetadata.FileMetadata fm = files.get(prefix + name);
+            String cloudHash = fm == null ? null : fm.hash;
+            String localHash = null;
+            try {
+                Path file = folderPath.resolve(name);
+                if (Files.isRegularFile(file)) {
+                    localHash = SyncUploadState.sha256(Files.readAllBytes(file));
+                }
+            } catch (IOException e) {
+                return true;
+            }
+            String baseHash = null;
+            if (uploadState != null) {
+                SyncUploadState.FileState st = uploadState.getFile(prefix + name);
+                baseHash = st == null ? null : st.hash;
+            }
+            if (localHash == null) {
+                // 本地缺这个分片（云端新增或本机被删），没法只靠上传收场
+                return true;
+            }
+            if (localHash.equals(cloudHash)) {
+                continue;
+            }
+            if (cloudHash == null || cloudHash.isEmpty()) {
+                if (baseHash == null) {
+                    continue; // 本机新增的分片，云端从没见过
+                }
+                return true;
+            }
+            if (cloudHash.equals(baseHash)) {
+                continue; // 云端没动过，是本机改的，正常上传
+            }
+            if (localHash.equals(baseHash)) {
+                return true; // 本机没动过，是云端改的，先拉回来
+            }
+            return true; // 两端都改了（或没有基线可判断），合并
+        }
+        return false;
+    }
+
+    /**
+     * 冲突败者落到 {@code <分片>.conflict-<设备名>-<时间>.md}。
+     * 这类文件不在分片清单里、也不参与上传，不会被哪一侧的清理逻辑删掉。
+     */
+    private void writeConflictCopies(Path folder, NoteMeta meta, List<BlockMerge.Conflict> conflicts) {
+        if (conflicts == null || conflicts.isEmpty()) {
+            return;
+        }
+        Map<String, String> blockShard = Map.of();
+        ShardManifest manifest = ShardManifest.read(folder);
+        if (manifest != null) {
+            blockShard = manifest.blockShards();
+        }
+        String device = deviceName();
+        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+        String fallbackShard = meta.shards.isEmpty() ? "note" : meta.shards.get(0);
+        int n = 0;
+        for (BlockMerge.Conflict conflict : conflicts) {
+            n++;
+            String shard = conflict.blockId() == null ? "" : blockShard.getOrDefault(conflict.blockId(), "");
+            if (shard.isEmpty()) {
+                shard = fallbackShard;
+            }
+            String base = shard + ".conflict-" + device + "-" + stamp + (conflicts.size() > 1 ? "-" + n : "");
+            String header = "<!-- 同步冲突副本：块 "
+                    + (conflict.blockId() == null || conflict.blockId().isEmpty() ? "整篇" : conflict.blockId())
+                    + " 的落败版本，来源设备 " + device + " -->\n\n";
+            try {
+                writeBytes(folder.resolve(base + ".md"),
+                        (header + conflict.text()).getBytes(StandardCharsets.UTF_8));
+                logger.info("[NoteFileSync] 已保存冲突副本: {}", base + ".md");
+            } catch (IOException e) {
+                logger.error("[NoteFileSync] 写冲突副本失败: {} - {}", base, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 冲突副本用的设备名：配置 sync.device.name 优先，空则取主机名。
+     * 文件名里只留字母、数字、汉字与 . _ -，其余替换成下划线。
+     */
+    private static String deviceName() {
+        String name = "";
+        try {
+            name = AppConfig.getInstance().getString(ConfigKeys.SYNC_DEVICE_NAME);
+        } catch (Exception ignored) {
+            // 配置未初始化时退回主机名
+        }
+        name = name == null ? "" : name.strip();
+        if (name.isEmpty()) {
+            try {
+                name = InetAddress.getLocalHost().getHostName();
+            } catch (Exception e) {
+                name = "";
+            }
+        }
+        name = name == null ? "" : name.strip();
+        if (name.isEmpty()) {
+            return "device";
+        }
+        String safe = name.replaceAll("[^A-Za-z0-9\\u4e00-\\u9fa5._-]", "_");
+        return safe.isEmpty() ? "device" : safe;
+    }
+
+    /** 读本地 _meta.yaml；不存在或读不出来返回 null。 */
+    private NoteMeta readLocalMeta(Path folder) {
+        Path file = folder.resolve(NoteMeta.FILE_NAME);
+        if (!Files.isRegularFile(file)) {
+            return null;
+        }
+        try {
+            return NoteMeta.read(file);
+        } catch (IOException e) {
+            logger.warn("[NoteFileSync] 读取分片元数据失败: {} - {}", file, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 读云端 _meta.yaml；不存在返回 null。 */
+    private NoteMeta downloadCloudNoteMeta(String folderName) {
+        try {
+            byte[] data = cloudProvider.download(folderName + "/" + NoteMeta.FILE_NAME);
+            if (data == null || data.length == 0) {
+                return null;
+            }
+            return NoteMeta.parse(new String(data, StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            logger.warn("[NoteFileSync] 下载云端分片元数据失败: {} - {}", folderName, e.getMessage());
+            return null;
+        }
+    }
+
+    private void writeBytes(Path target, byte[] data) throws IOException {
+        Path parent = target.toAbsolutePath().getParent();
+        if (parent != null && !Files.exists(parent)) {
+            Files.createDirectories(parent);
+        }
+        Path tmp = Files.createTempFile(parent, target.getFileName().toString(), ".tmp");
+        try {
+            Files.write(tmp, data);
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    /** 本轮有多少篇云端分片笔记因为本机还是 v1 而没处理，汇总提示一次。 */
+    private void warnMigrationHints() {
+        int hints = migrationHints.get();
+        if (hints > 0) {
+            logger.warn("[NoteFileSync] 云端有 {} 篇分片笔记未处理：本机对应笔记还是 v1 单文件格式，请先执行存储迁移", hints);
+        }
+    }
+
     /**
      * 更新同步元数据（上传后）
      */
     private void updateSyncMetadata(SyncMetadata syncMeta, Path folderPath) {
+        String folderName = folderPath.getFileName().toString();
+        if (ShardedNoteStore.isSharded(folderPath)) {
+            updateShardedSyncMetadata(syncMeta, folderPath, folderName);
+            return;
+        }
         try {
             String relativePath = fileStorage.getNotesDir().relativize(folderPath).toString().replace("\\", "/");
             Path noteFile = folderPath.resolve("note.md");
@@ -1147,6 +1990,51 @@ public class NoteFileSync {
         } catch (IOException e) {
             // ignore
         }
+    }
+
+    /**
+     * 分片笔记的元数据记录：入口是 _meta.yaml（版本 + hash + 时间），
+     * 每个分片各记一条 hash，供「版本相同但内容分歧」的判定使用。
+     */
+    private void updateShardedSyncMetadata(SyncMetadata syncMeta, Path folderPath, String folderName) {
+        try {
+            Path metaFile = folderPath.resolve(NoteMeta.FILE_NAME);
+            NoteMeta meta = NoteMeta.read(metaFile);
+            syncMeta.getFiles().remove(folderName);
+            Set<String> keep = new HashSet<>();
+            Path shardDir = folderPath;
+            recordShardedFile(syncMeta, metaFile, folderName + "/" + NoteMeta.FILE_NAME, keep, meta.version);
+            for (String shard : meta.shards) {
+                Path file = shardDir.resolve(shard + ".md");
+                if (Files.isRegularFile(file)) {
+                    recordShardedFile(syncMeta, file, folderName + "/" + shard + ".md", keep, meta.version);
+                }
+            }
+            List<String> stale = new ArrayList<>();
+            for (String key : syncMeta.getFiles().keySet()) {
+                if (key.startsWith(folderName + "/") && key.endsWith(".md") && !keep.contains(key)) {
+                    stale.add(key);
+                }
+            }
+            for (String key : stale) {
+                syncMeta.getFiles().remove(key);
+            }
+        } catch (IOException e) {
+            logger.warn("[NoteFileSync] 记录分片同步元数据失败: {} - {}", folderName, e.getMessage());
+        }
+    }
+
+    private void recordShardedFile(SyncMetadata syncMeta, Path file, String key,
+            Set<String> keep, int version) throws IOException {
+        keep.add(key);
+        byte[] data = Files.readAllBytes(file);
+        SyncMetadata.FileMetadata fm = syncMeta.getFiles().computeIfAbsent(key, k -> new SyncMetadata.FileMetadata());
+        fm.path = key;
+        fm.lastModified = Files.getLastModifiedTime(file).toMillis();
+        fm.size = data.length;
+        fm.hash = SyncUploadState.sha256(data);
+        fm.version = version;
+        fm.cloudModified = fm.lastModified;
     }
 
     /**
@@ -1168,6 +2056,10 @@ public class NoteFileSync {
     private void updateSyncMetadataFromCloud(SyncMetadata syncMeta, String folderName, CloudFileInfo cloudFolder) {
         try {
             Path localFolder = fileStorage.getNotesDir().resolve(folderName);
+            if (ShardedNoteStore.isSharded(localFolder)) {
+                updateShardedSyncMetadata(syncMeta, localFolder, folderName);
+                return;
+            }
             Path noteFile = localFolder.resolve("note.md");
             
             if (Files.exists(noteFile)) {
@@ -1197,11 +2089,19 @@ public class NoteFileSync {
     /**
      * 上传 .sync_meta.json 到云端
      */
-    private boolean uploadSyncMetaToCloud(SyncMetadata syncMeta) {
+    private boolean uploadSyncMetaToCloud(SyncMetadata syncMeta, SyncUploadState state, boolean cloudHasMeta) {
         try {
-            String json = syncMeta.toJson();
-            byte[] data = json.getBytes(StandardCharsets.UTF_8);
-            if (cloudProvider.upload(".sync_meta.json", data)) {
+            byte[] data = syncMeta.toJson().getBytes(StandardCharsets.UTF_8);
+            String hash = SyncUploadState.sha256(data);
+            boolean skip = AppConfig.getInstance().getBoolean(ConfigKeys.SYNC_META_SKIP_UNCHANGED)
+                    && cloudHasMeta
+                    && hash.equals(state.getMetaHash());
+            if (skip) {
+                logger.debug("[NoteFileSync] .sync_meta.json 无变化，跳过上传");
+                return true;
+            }
+            if (cloudProvider.upload(SyncMetadata.META_FILE_NAME, data)) {
+                state.setMetaHash(hash);
                 logger.info("[NoteFileSync] 已上传 .sync_meta.json 到云端 (" + data.length + " bytes)");
                 return true;
             }

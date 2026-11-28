@@ -38,8 +38,7 @@ public class NoteH1Parser {
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             if (line.contains(fileForm) && BlockIdCodec.parse(line.strip()).isPresent()) {
-                boolean titled = i > 0 && DefaultChunker.isBoundaryTitle(lines[i - 1],
-                        i < 2 || lines[i - 2].isBlank());
+                boolean titled = i > 0 && DefaultChunker.isBoundaryTitle(lines[i - 1]);
                 return offsetOfLine(content, (titled ? i - 1 : i) + 1);
             }
         }

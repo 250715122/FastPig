@@ -2,6 +2,7 @@ package com.gt.service;
 
 import com.gt.NoteDto;
 import com.gt.NoteRepository;
+import com.gt.kb.model.BlockMeta;
 import com.gt.kb.repo.BlockCatalog;
 import com.gt.storage.NoteFileStorage;
 import org.junit.jupiter.api.AfterEach;
@@ -14,6 +15,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -144,5 +147,25 @@ public class NoteServiceBlockCatalogTest {
 
         assertTrue(catalog.searchByTitlePrefix("mysql", "sy", 10).isEmpty());
         assertEquals(1, catalog.searchByTitlePrefix("mysql", "mcx", 10).size());
+    }
+
+    @Test
+    public void updateBlockStatusWritesIdLineAndSkipsNoopSave() {
+        NoteDto n = note("mysql", "# 索引\n<!-- ku:abcd2345 -->\n\n正文一\n");
+        service.save(n);
+        int before = service.load(n.id).version;
+
+        int changed = service.updateBlockStatus("ku_abcd2345", BlockMeta.STATUS_VERIFIED);
+        assertTrue(changed > before, "状态变了应该保存出一个新版本");
+        NoteDto saved = service.load(n.id);
+        assertTrue(saved.bodyMd.contains("<!-- ku:abcd2345 status=verified -->"), saved.bodyMd);
+
+        int same = service.updateBlockStatus("ku_abcd2345", BlockMeta.STATUS_VERIFIED);
+        assertEquals(changed, same, "重复设置同一状态不该再涨版本");
+
+        service.updateBlockStatus("ku_abcd2345", BlockMeta.STATUS_DRAFT);
+        assertFalse(service.load(n.id).bodyMd.contains("status="), "改回草稿应摘掉属性");
+        assertThrows(IllegalArgumentException.class,
+                () -> service.updateBlockStatus("ku_zzzzzzzz", BlockMeta.STATUS_VERIFIED));
     }
 }

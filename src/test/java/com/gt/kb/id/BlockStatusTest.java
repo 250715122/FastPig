@@ -93,6 +93,18 @@ class BlockStatusTest {
     }
 
     @Test
+    @DisplayName("读状态：没写属性按 draft，二次切分段归父块，坏值也按 draft")
+    void statusOfReadsIdLineWithDraftDefault() {
+        String body = "# 甲\n<!-- ku:aaaa2222 status=verified -->\n\n正文甲。\n\n"
+                + "# 乙\n<!-- ku:bbbb3333 -->\n\n正文乙。\n";
+        assertEquals(BlockMeta.STATUS_VERIFIED, BlockStatus.statusOf(body, "ku_aaaa2222"));
+        assertEquals(BlockMeta.STATUS_VERIFIED, BlockStatus.statusOf(body, "ku_aaaa2222#p2"));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockStatus.statusOf(body, "ku_bbbb3333"));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockStatus.statusOf(body, "ku_zzzzzzzz"));
+        assertEquals(BlockMeta.STATUS_DRAFT, BlockStatus.statusOf(null, "ku_aaaa2222"));
+    }
+
+    @Test
     @DisplayName("空正文与 null 都不炸")
     void nullAndEmptyBodiesAreSafe() {
         assertTrue(BlockStatus.restrictedMarks(null).isEmpty());

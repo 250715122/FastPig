@@ -163,7 +163,106 @@ class EvalQueriesTest {
                     - title: 只有标题
                 """;
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> EvalQueries.parse(yaml));
-        assertTrue(e.getMessage().contains("缺少 note"), e.getMessage());
+        assertTrue(e.getMessage().contains("note 或 block"), e.getMessage());
+    }
+
+    @Test
+    void blockExpectNeedsNoNote() {
+        List<EvalQueries.Query> qs = EvalQueries.parse("""
+                - id: q001
+                  query: 怎么看目录占用空间
+                  kind: 精确命令
+                  expect:
+                    - block: ku_cpsmzr3w
+                """);
+        EvalQueries.Expect e = qs.get(0).expect().get(0);
+        assertEquals("ku_cpsmzr3w", e.block());
+        assertTrue(e.hasBlock());
+        assertFalse(e.noteLevel());
+        assertEquals("", e.note());
+    }
+
+    @Test
+    void blockIdFileSyntaxAndBareSuffixAreNormalized() {
+        List<EvalQueries.Query> qs = EvalQueries.parse("""
+                - id: q001
+                  query: 一
+                  kind: 概念
+                  expect:
+                    - block: ku:cpsmzr3w
+                    - block: cpsmzr3w
+                """);
+        assertEquals("ku_cpsmzr3w", qs.get(0).expect().get(0).block());
+        assertEquals("ku_cpsmzr3w", qs.get(0).expect().get(1).block());
+    }
+
+    @Test
+    void blockAndNoteCanBeCombined() {
+        List<EvalQueries.Query> qs = EvalQueries.parse("""
+                - id: q001
+                  query: 一
+                  kind: 概念
+                  expect:
+                    - note: linux
+                      block: ku_cpsmzr3w
+                """);
+        EvalQueries.Expect e = qs.get(0).expect().get(0);
+        assertEquals("linux", e.note());
+        assertEquals("ku_cpsmzr3w", e.block());
+    }
+
+    @Test
+    void invalidBlockIdRejected() {
+        String yaml = """
+                - id: q001
+                  query: 一
+                  kind: 概念
+                  expect:
+                    - block: ku_notbase32
+                """;
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> EvalQueries.parse(yaml));
+        assertTrue(e.getMessage().contains("块 ID 不合法"), e.getMessage());
+    }
+
+    @Test
+    void trailingCommentAfterValueIsStripped() {
+        List<EvalQueries.Query> qs = EvalQueries.parse("""
+                - id: q001   # 编号
+                  query: 一   # 查询
+                  kind: 概念
+                  expect:
+                    - block: ku_cpsmzr3w   # 查看目录占用空间
+                """);
+        assertEquals("q001", qs.get(0).id());
+        assertEquals("ku_cpsmzr3w", qs.get(0).expect().get(0).block());
+    }
+
+    @Test
+    void hashInsideQuotesOrWordIsKept() {
+        List<EvalQueries.Query> qs = EvalQueries.parse("""
+                - id: q001
+                  query: "标题 #1 怎么看"
+                  kind: 概念
+                  expect:
+                    - note: csharp
+                      title: C# 入门
+                """);
+        assertEquals("标题 #1 怎么看", qs.get(0).text());
+        assertEquals("C# 入门", qs.get(0).expect().get(0).title());
+    }
+
+    @Test
+    void unknownProfileRejected() {
+        String yaml = """
+                - id: q001
+                  query: 一
+                  kind: 概念
+                  profile: agent
+                  expect:
+                    - note: a
+                """;
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> EvalQueries.parse(yaml));
+        assertTrue(e.getMessage().contains("profile"), e.getMessage());
     }
 
     @Test

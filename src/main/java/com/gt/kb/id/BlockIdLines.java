@@ -35,6 +35,21 @@ final class BlockIdLines {
         return false;
     }
 
+    /** 目标块的 ID 行；正文里没有这个块（或 ID 非法）就是空。 */
+    static Optional<BlockIdCodec.IdLine> find(String bodyMd, String blockId) {
+        String id = knowledgeId(blockId);
+        if (bodyMd == null || bodyMd.isEmpty() || !BlockIdCodec.isValidId(id)) {
+            return Optional.empty();
+        }
+        for (String line : split(bodyMd)) {
+            Optional<BlockIdCodec.IdLine> parsed = BlockIdCodec.parse(line);
+            if (parsed.isPresent() && parsed.get().id().equals(id)) {
+                return parsed;
+            }
+        }
+        return Optional.empty();
+    }
+
     /**
      * 用 fn 改写目标块的 ID 行。
      *

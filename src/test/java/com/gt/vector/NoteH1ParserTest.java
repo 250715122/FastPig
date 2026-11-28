@@ -1,5 +1,7 @@
 package com.gt.vector;
 
+import com.gt.AppConfig;
+import com.gt.config.ConfigKeys;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -58,14 +60,28 @@ class NoteH1ParserTest {
     @Test
     @DisplayName("预览分节与索引分块口径一致")
     void sectionRangeFollowsBlocks() {
-        int caret = NOTE.indexOf("MetaspaceSize");
-        int[] range = NoteH1Parser.findSectionRange(NOTE, caret);
-        assertEquals(NOTE.indexOf("## 元空间"), range[0]);
-        assertEquals(NOTE.length(), range[1]);
+        // 默认只按 H1 切，这篇只有一个 H1、整篇一节；把上限放到 2 才能验「按 H2 分节」
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, "2");
+        try {
+            int caret = NOTE.indexOf("MetaspaceSize");
+            int[] range = NoteH1Parser.findSectionRange(NOTE, caret);
+            assertEquals(NOTE.indexOf("## 元空间"), range[0]);
+            assertEquals(NOTE.length(), range[1]);
 
-        int[] first = NoteH1Parser.findSectionRange(NOTE, NOTE.indexOf("先看整体占用"));
-        assertEquals(0, first[0]);
-        assertEquals(NOTE.indexOf("## 堆外内存"), first[1]);
+            int[] first = NoteH1Parser.findSectionRange(NOTE, NOTE.indexOf("先看整体占用"));
+            assertEquals(0, first[0]);
+            assertEquals(NOTE.indexOf("## 堆外内存"), first[1]);
+        } finally {
+            AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, null);
+        }
+    }
+
+    @Test
+    @DisplayName("默认只按一级标题分节：只有一条 H1 时整篇就是一块")
+    void sectionRangeFollowsH1OnlyByDefault() {
+        int[] range = NoteH1Parser.findSectionRange(NOTE, NOTE.indexOf("MetaspaceSize"));
+        assertEquals(0, range[0]);
+        assertEquals(NOTE.length(), range[1]);
     }
 
     @Test

@@ -8,6 +8,7 @@ import com.gt.config.ConfigKeys;
 import com.gt.kb.chunk.IndexBlocks;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockRepository;
+import com.gt.kb.repo.SearchLog;
 import com.gt.kb.text.IndexTextBuilder;
 import com.gt.storage.NoteFileStorage;
 
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * 向量检索管理器 - 协调触发逻辑、搜索和显示
@@ -42,7 +44,8 @@ public class VectorSearchManager {
     private LuceneVectorSearchService searchService;
     private BlockRepository blockRepository; // AI 档位回源取完整块正文用
     private VectorSearchPanel searchPanel;
-    private BiConsumer<String, String> onSelectCallback; // (noteKey, h1Title) -> void
+    private Consumer<LuceneVectorSearchService.VectorSearchResult> onSelectCallback;
+    private VectorSearchPanel.GovernanceHandler governanceHandler;
     private Window parentWindow; // 保存父窗口引用，用于显示下载提示
     
     private String lastQuery = "";
@@ -103,10 +106,14 @@ public class VectorSearchManager {
             // 创建搜索面板
             searchPanel = new VectorSearchPanel(parent);
             searchPanel.setOnSelectCallback(result -> {
+                logPick(result);
                 if (onSelectCallback != null) {
-                    onSelectCallback.accept(result.noteKey, result.h1Title);
+                    onSelectCallback.accept(result);
                 }
             });
+            if (governanceHandler != null) {
+                searchPanel.setGovernanceHandler(governanceHandler);
+            }
             
             logger.info("初始化完成，索引数量: {}", searchService.getIndexedCount());
             
@@ -320,8 +327,35 @@ public class VectorSearchManager {
     /**
      * 设置选择回调
      */
-    public void setOnSelectCallback(BiConsumer<String, String> callback) {
+    public void setOnSelectCallback(Consumer<LuceneVectorSearchService.VectorSearchResult> callback) {
         this.onSelectCallback = callback;
+    }
+
+    /** 检索结果右键治理回调；面板在 initialize() 里才创建，先存后接。 */
+    public void setGovernanceHandler(VectorSearchPanel.GovernanceHandler handler) {
+        this.governanceHandler = handler;
+        if (searchPanel != null) {
+            searchPanel.setGovernanceHandler(handler);
+        }
+    }
+
+    /**
+     * 记一次点选，健康报告的「热门但未验证」据此排序。
+     *
+     * 桌面端与网页端共用同一个 searchlog.db；每次只开一次连接，点选频率低，
+     * 不必为此常驻一个连接。写失败不影响打开笔记。
+     */
+    private void logPick(LuceneVectorSearchService.VectorSearchResult result) {
+        if (result == null) {
+            return;
+        }
+        try (SearchLog log = new SearchLog(
+                Paths.get(System.getProperty("user.dir"), "searchlog.db").toString())) {
+            log.writePick(result.blockId == null ? "" : result.blockId, result.noteKey,
+                    lastQuery, "human", SearchLog.ACTOR_HUMAN);
+        } catch (RuntimeException e) {
+            logger.warn("[VectorSearch] 点选记录失败: {}", e.getMessage());
+        }
     }
     
     /**
@@ -345,6 +379,11 @@ public class VectorSearchManager {
      */
     public int getIndexedCount() {
         return searchService != null ? searchService.getIndexedCount() : 0;
+    }
+
+    /** 健康报告/近重复检查用：索引里已存的向量，不重新推理。索引不可用时返回空表。 */
+    public java.util.List<com.gt.kb.model.BlockVector> allVectors() {
+        return searchService == null ? java.util.List.of() : searchService.allVectors();
     }
     
     // ==================== 索引管理 ====================

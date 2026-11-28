@@ -5,6 +5,7 @@ import com.gt.NoteDto;
 import com.gt.config.ConfigKeys;
 import com.gt.kb.chunk.IndexBlocks;
 import com.gt.kb.model.BlockMeta;
+import com.gt.kb.model.BlockVector;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.BlockCatalog;
 import com.gt.kb.repo.SingleFileBlockRepository;
@@ -26,13 +27,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -316,19 +320,20 @@ class LuceneVectorSearchServiceTest {
     @Test
     @DisplayName("删掉一个块，它的文档从索引消失，其余块不重算")
     void removedBlockIsDeleted() {
-        // 用已迁移的笔记：原文 ID 不随行号变化，才能断言"其余块没动"
+        // 用已迁移的笔记：原文 ID 不随行号变化，才能断言"其余块没动"。
+        // 每个块都有自己的 H1，删掉最后一块不会动到前面块的行范围。
         String migrated = """
                 # 内存调优
                 <!-- ku:aaaa2222 -->
 
                 先看整体占用。
 
-                ## 堆外内存
+                # 堆外内存
                 <!-- ku:bbbb3333 -->
 
                 查看 DirectByteBuffer。
 
-                ## 元空间
+                # 元空间
                 <!-- ku:cccc4444 -->
 
                 调整 MetaspaceSize。
@@ -338,7 +343,7 @@ class LuceneVectorSearchServiceTest {
         int before = svc.getIndexedCount();
         embedder.embedded.clear();
 
-        n.bodyMd = migrated.substring(0, migrated.indexOf("## 元空间"));
+        n.bodyMd = migrated.substring(0, migrated.indexOf("# 元空间"));
         List<KnowledgeBlock> blocks = IndexBlocks.of(n);
         svc.indexNote(n, blocks);
 
@@ -401,12 +406,12 @@ class LuceneVectorSearchServiceTest {
 
                 先看整体占用。
 
-                ## 堆外内存
+                # 堆外内存
                 <!-- ku:bbbb3333 -->
 
                 查看 DirectByteBuffer。
 
-                ## 元空间
+                # 元空间
                 <!-- ku:cccc4444 -->
 
                 调整 MetaspaceSize。
@@ -447,24 +452,30 @@ class LuceneVectorSearchServiceTest {
     @Test
     @DisplayName("命中块带回 blockId、面包屑和行号，可直接跳转")
     void searchReturnsBlockLocation() {
-        NoteDto n = note("mysql", NOTE);
-        List<KnowledgeBlock> blocks = IndexBlocks.of(n);
-        svc.indexNote(n, blocks);
+        // 默认只按 H1 切，这篇整篇一块；把上限放到 2 才有独立的「元空间」块可断言行号
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, "2");
+        try {
+            NoteDto n = note("mysql", NOTE);
+            List<KnowledgeBlock> blocks = IndexBlocks.of(n);
+            svc.indexNote(n, blocks);
 
-        List<VectorSearchResult> results = svc.search("元空间 MetaspaceSize", 10);
-        assertFalse(results.isEmpty());
-        VectorSearchResult hit = results.stream()
-                .filter(r -> "元空间".equals(r.h1Title)).findFirst().orElseThrow();
-        KnowledgeBlock expected = blocks.stream()
-                .filter(b -> "元空间".equals(b.title())).findFirst().orElseThrow();
+            List<VectorSearchResult> results = svc.search("元空间 MetaspaceSize", 10);
+            assertFalse(results.isEmpty());
+            VectorSearchResult hit = results.stream()
+                    .filter(r -> "元空间".equals(r.h1Title)).findFirst().orElseThrow();
+            KnowledgeBlock expected = blocks.stream()
+                    .filter(b -> "元空间".equals(b.title())).findFirst().orElseThrow();
 
-        assertEquals("mysql", hit.noteKey);
-        assertEquals("MySQL 运维", hit.noteDesc);
-        assertEquals(expected.parentBlockId(), hit.blockId);
-        assertEquals(expected.pathText(), hit.path);
-        assertEquals(expected.startLine(), hit.startLine);
-        assertTrue(hit.startLine > 1);
-        assertTrue(hit.content.contains("MetaspaceSize"), hit.content);
+            assertEquals("mysql", hit.noteKey);
+            assertEquals("MySQL 运维", hit.noteDesc);
+            assertEquals(expected.parentBlockId(), hit.blockId);
+            assertEquals(expected.pathText(), hit.path);
+            assertEquals(expected.startLine(), hit.startLine);
+            assertTrue(hit.startLine > 1);
+            assertTrue(hit.content.contains("MetaspaceSize"), hit.content);
+        } finally {
+            AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, null);
+        }
     }
 
     @Test
@@ -653,6 +664,91 @@ class LuceneVectorSearchServiceTest {
         }
     }
 
+    // ==================== 分级敏感度：high 挡 AI，medium 出口打码 ====================
+
+    @Test
+    @DisplayName("标了 high 的块退出 AI 档位，人档位照常搜得到，全文回源也剔掉它")
+    void highBlockLeavesAiProfileButStaysForHuman() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖、端口与日志目录。".repeat(30)
+                + "\n\n# 账号\n<!-- ku:bbbb3333 -->\n\n" + "值班口令 hunter7 只给值班人。".repeat(30) + "\n";
+        String marked = body.replace("<!-- ku:bbbb3333 -->", "<!-- ku:bbbb3333 sensitivity=high -->");
+
+        NoteDto n = note("mysql", body);
+        n.id = UUID.randomUUID().toString();
+        n.visibility = NoteDto.VISIBILITY_AI;
+        NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        // 基线：没标记时 AI 档位确实搜得到这段，下面的断言才不是空转
+        assertTrue(svc.search("hunter7 值班口令", 10, SearchProfile.AI, SearchFilter.forProfile(SearchProfile.AI))
+                .stream().anyMatch(r -> "ku_bbbb3333".equals(r.blockId)), "基线没立住");
+
+        n.bodyMd = marked;
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        List<VectorSearchResult> aiHits = svc.search("hunter7 值班口令", 10, SearchProfile.AI,
+                SearchFilter.forProfile(SearchProfile.AI));
+        assertTrue(aiHits.stream().noneMatch(r -> "ku_bbbb3333".equals(r.blockId)), "AI 档位漏出了 high 块: " + aiHits);
+        assertTrue(aiHits.stream().noneMatch(r -> r.content != null && r.content.contains("hunter7")),
+                "AI 档位漏出了 high 正文: " + aiHits);
+
+        // high 与 secret 的分界就在这一条：人档位不受影响
+        List<VectorSearchResult> humanHits = svc.search("hunter7 值班口令", 10, SearchProfile.HUMAN,
+                SearchFilter.forProfile(SearchProfile.HUMAN));
+        assertTrue(humanHits.stream().anyMatch(r -> "ku_bbbb3333".equals(r.blockId)),
+                "high 只挡 AI，人档位应当还能查到: " + humanHits);
+
+        BlockCatalog catalog = new BlockCatalog(tempDir.resolve("kb.db").toString());
+        try (SingleFileBlockRepository repo = new SingleFileBlockRepository(storage, catalog)) {
+            svc.setBlockRepository(repo);
+            VectorSearchResult noteHit = svc.search("mysql", 10, SearchProfile.AI,
+                    SearchFilter.forProfile(SearchProfile.AI)).stream()
+                    .filter(r -> r.blockId.isEmpty()).findFirst().orElseThrow();
+            assertFalse(noteHit.content.contains("hunter7"), noteHit.content);
+            assertTrue(noteHit.content.contains("先装包"), "不该牵连同篇的别的块: " + noteHit.content);
+        }
+    }
+
+    @Test
+    @DisplayName("medium 不排除只打码：人档位看到原地址，AI 档位看到 192.168.*.*")
+    void mediumContentIsMaskedOnlyAtAiExit() {
+        String body = "# 部署\n<!-- ku:aaaa2222 -->\n\n" + "先装包，再核对依赖、端口与日志目录。".repeat(30)
+                + "\n\n# 拓扑\n<!-- ku:bbbb3333 -->\n\n" + "主库地址是 192.168.1.10，从库另算，端口 3306。".repeat(30) + "\n";
+
+        NoteDto n = note("mysql", body);
+        n.id = UUID.randomUUID().toString();
+        n.visibility = NoteDto.VISIBILITY_AI;
+        NoteFileStorage storage = new NoteFileStorage(tempDir.toString());
+        storage.saveToFile(n);
+        svc.indexNote(n, IndexBlocks.of(n));
+
+        List<VectorSearchResult> human = svc.search("192.168.1.10 主库地址", 10, SearchProfile.HUMAN,
+                SearchFilter.forProfile(SearchProfile.HUMAN));
+        assertTrue(human.stream().anyMatch(r -> r.content != null && r.content.contains("192.168.1.10")),
+                "人档位不该被打码: " + human);
+
+        List<VectorSearchResult> ai = svc.search("192.168.1.10 主库地址", 10, SearchProfile.AI,
+                SearchFilter.forProfile(SearchProfile.AI));
+        assertTrue(ai.stream().anyMatch(r -> "ku_bbbb3333".equals(r.blockId)), "medium 不该被排除: " + ai);
+        assertTrue(ai.stream().noneMatch(r -> r.content != null && r.content.contains("192.168.1.10")),
+                "AI 出口漏出了内网地址: " + ai);
+        assertTrue(ai.stream().anyMatch(r -> r.content != null && r.content.contains("192.168.*.*")),
+                "打码要留住「这是内网地址」这个上下文: " + ai);
+
+        // 命中笔记名文档等于命中整篇，回源正文同样要打码
+        BlockCatalog catalog = new BlockCatalog(tempDir.resolve("kb.db").toString());
+        try (SingleFileBlockRepository repo = new SingleFileBlockRepository(storage, catalog)) {
+            svc.setBlockRepository(repo);
+            VectorSearchResult noteHit = svc.search("mysql", 10, SearchProfile.AI,
+                    SearchFilter.forProfile(SearchProfile.AI)).stream()
+                    .filter(r -> r.blockId.isEmpty()).findFirst().orElseThrow();
+            assertFalse(noteHit.content.contains("192.168.1.10"), noteHit.content);
+            assertTrue(noteHit.content.contains("192.168.*.*"), noteHit.content);
+        }
+    }
+
     // ==================== 混合检索三通道 ====================
 
     private static final String DOCKER = """
@@ -702,16 +798,21 @@ class LuceneVectorSearchServiceTest {
     @Test
     @DisplayName("向量算不出来时 BM25 仍然出结果，不再整体返回空")
     void keywordChannelsSurviveEmbeddingFailure() {
-        NoteDto n = note("mysql", NOTE);
-        svc.indexNote(n, IndexBlocks.of(n));
-        embedder.nullFor = "元空间";
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, "2");
+        try {
+            NoteDto n = note("mysql", NOTE);
+            svc.indexNote(n, IndexBlocks.of(n));
+            embedder.nullFor = "元空间";
 
-        List<VectorSearchResult> results = svc.search("元空间", 10);
-        VectorSearchResult hit = results.stream()
-                .filter(r -> "元空间".equals(r.h1Title)).findFirst().orElseThrow();
+            List<VectorSearchResult> results = svc.search("元空间", 10);
+            VectorSearchResult hit = results.stream()
+                    .filter(r -> "元空间".equals(r.h1Title)).findFirst().orElseThrow();
 
-        // 「元空间」没有 ASCII 串，精确通道为空；只剩 BM25
-        assertEquals(EnumSet.of(Channel.BM25), hit.channels, hit.toString());
+            // 「元空间」没有 ASCII 串，精确通道为空；只剩 BM25
+            assertEquals(EnumSet.of(Channel.BM25), hit.channels, hit.toString());
+        } finally {
+            AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, null);
+        }
     }
 
     @Test
@@ -736,6 +837,34 @@ class LuceneVectorSearchServiceTest {
 
         assertTrue(draft > 0);
         assertEquals(draft * 0.5f, deprecated, 1e-6f, "search.deprecated.penalty 默认 0.5");
+    }
+
+    @Test
+    @DisplayName("原始层块降权：人档位仍能搜到，分数乘以 raw.penalty")
+    void rawLayerBlockIsPenalizedForHumans() {
+        float curated = topLayerScoreOf(tempDir.resolve("curated"), NoteDto.LAYER_CURATED);
+        float raw = topLayerScoreOf(tempDir.resolve("raw"), NoteDto.LAYER_RAW);
+
+        assertTrue(curated > 0);
+        assertTrue(raw > 0, "原始层只降权不排除，人档位要能搜到");
+        assertEquals(curated * 0.7f, raw, 1e-6f, "search.raw.penalty 默认 0.7");
+    }
+
+    /** 在独立索引目录里建一篇指定层的单块笔记，返回同一查询的最高分。 */
+    private float topLayerScoreOf(Path dir, String layer) {
+        NoteDto n = note("mysql", "# 元空间\n\n调整 MetaspaceSize。\n");
+        n.layer = layer;
+        LuceneVectorSearchService other = new LuceneVectorSearchService(embedder);
+        other.initialize(dir);
+        try {
+            assertTrue(other.isAvailable(), other.getErrorMessage());
+            other.indexNote(n, IndexBlocks.of(n));
+            return other.search("MetaspaceSize", 10).stream()
+                    .filter(r -> r.blockId != null && !r.blockId.isEmpty())
+                    .map(r -> r.score).findFirst().orElseThrow();
+        } finally {
+            other.close();
+        }
     }
 
     /** 在独立索引目录里建一篇单块笔记，返回指定状态下同一查询的最高分。 */
@@ -780,7 +909,7 @@ class LuceneVectorSearchServiceTest {
     void perNoteQuotaBackfillsFromSingleNote() {
         StringBuilder body = new StringBuilder("# 参数\n");
         for (int i = 1; i <= 6; i++) {
-            body.append("\n## 参数").append(i)
+            body.append("\n# 参数").append(i)
                     .append("\n\n调整 MetaspaceSize 与 ReservedCodeCacheSize 的第").append(i).append("项配置。\n");
         }
         NoteDto n = note("mysql", body.toString());
@@ -797,12 +926,71 @@ class LuceneVectorSearchServiceTest {
         return new KnowledgeBlock(b.id(), b.noteKey(), b.title(), b.level(), b.path(), b.body(),
                 b.startLine(), b.endLine(), b.contentHash(),
                 new BlockMeta(meta.type(), status, meta.supersededBy(), meta.scope(),
-                        meta.sources(), meta.updatedAt()));
+                        meta.sources(), meta.updatedAt(), meta.sensitivity()));
     }
 
     // ==================== 向量来源 ====================
 
     /** 记录每次 embed 的文本，用来断言差量索引到底重算了哪些块。 */
+    @Test
+    @DisplayName("allVectors 读回索引里已存的向量，不重新 embedding")
+    void allVectorsReusesStoredVectors() {
+        NoteDto n = note("mysql", NOTE);
+        List<KnowledgeBlock> blocks = IndexBlocks.of(n);
+        svc.indexNote(n, blocks);
+        embedder.embedded.clear();
+
+        List<BlockVector> vectors = svc.allVectors();
+
+        assertTrue(embedder.embedded.isEmpty(), "读向量不该触发推理: " + embedder.embedded);
+        Map<String, BlockVector> byDoc = new HashMap<>();
+        for (BlockVector v : vectors) {
+            assertNotNull(v.docId());
+            byDoc.put(v.docId(), v);
+        }
+        for (KnowledgeBlock b : blocks) {
+            BlockVector v = byDoc.get(b.id());
+            assertNotNull(v, "缺块向量: " + b.id());
+            assertEquals("mysql", v.noteKey());
+            if (IndexBlocks.isNoteDoc(b)) {
+                // 笔记名文档代表整篇笔记，不挂任何知识块 ID
+                assertEquals("", v.blockId());
+                continue;
+            }
+            assertEquals(b.id(), v.blockId());
+            assertArrayEquals(CountingEmbedder.vectorOf(IndexTextBuilder.build(b)), v.vector(), 1e-6f,
+                    "存的应是建索引时那份向量: " + b.id());
+        }
+    }
+
+    @Test
+    @DisplayName("allVectors 在只读索引上也能读——迁移/体检不抢写锁")
+    void allVectorsWorksOnReadOnlyIndex() {
+        NoteDto n = note("mysql", NOTE);
+        svc.indexNote(n, IndexBlocks.of(n));
+        svc.close();
+
+        LuceneVectorSearchService reader = new LuceneVectorSearchService(embedder);
+        reader.initializeReadOnly(indexDir);
+        try {
+            assertTrue(reader.isAvailable(), reader.getErrorMessage());
+            assertFalse(reader.allVectors().isEmpty());
+        } finally {
+            reader.close();
+            svc = new LuceneVectorSearchService(embedder);
+            svc.initialize(indexDir);
+        }
+    }
+
+    @Test
+    @DisplayName("索引不可用时 allVectors 返回空表，不抛异常")
+    void allVectorsReturnsEmptyWhenUnavailable() {
+        LuceneVectorSearchService broken = new LuceneVectorSearchService(embedder);
+        // 故意不 initialize：available=false
+        assertTrue(broken.allVectors().isEmpty());
+        broken.close();
+    }
+
     private static final class CountingEmbedder implements Embedder {
 
         final List<String> embedded = new ArrayList<>();

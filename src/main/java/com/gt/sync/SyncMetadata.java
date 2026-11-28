@@ -60,7 +60,13 @@ public class SyncMetadata {
 
         try {
             String content = serialize();
-            Files.writeString(metaFile, content, StandardCharsets.UTF_8);
+            Path tmp = Files.createTempFile(notesDir, META_FILE_NAME, ".tmp");
+            try {
+                Files.writeString(tmp, content, StandardCharsets.UTF_8);
+                Files.move(tmp, metaFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
         } catch (IOException e) {
             logger.error("[SyncMetadata] 保存失败: " + e.getMessage());
         }
@@ -227,6 +233,8 @@ public class SyncMetadata {
     private String serialize() {
         StringBuilder sb = new StringBuilder();
         sb.append("{\n");
+        // 分片格式起按文件记录（mysql/0010.md、mysql/_meta.yaml），旧版只记目录名
+        sb.append("  \"formatVersion\": 2,\n");
         sb.append("  \"lastSyncTime\": ").append(lastSyncTime).append(",\n");
         sb.append("  \"files\": {\n");
         

@@ -14,18 +14,18 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 默认切分器：多级标题 / 编号标题 / 日期条目 / 已有块 ID 行都算边界，
- * 代码围栏内的行一律不参与边界判定。
+ * 默认切分器：ATX 标题（级别不超过 {@link ChunkProfile#maxHeadingLevel()}）与已有块 ID 行算边界，
+ * 代码围栏内的行一律不参与边界判定。编号行与日期都不是边界——它们是内容，不是知识单元的分界。
  *
  * 产出分两种：{@link #chunk} 给知识块（原文里有 ID，可引用、可治理），
  * {@link #chunkForIndex} 给索引块（知识块超长时二次切分，ID 形如 父ID#p2，不写回原文）。
  */
 public final class DefaultChunker implements Chunker {
 
+    /** 二次切分时任何级别的 ATX 标题都可以当索引段边界。 */
+    private static final int ANY_HEADING_LEVEL = 6;
+
     private static final Pattern ATX = Pattern.compile("^(#{1,6})\\s+(\\S.*)$");
-    private static final Pattern NUMBERED = Pattern.compile("^(\\d+(?:\\.\\d+){0,3})[、.\\s]\\s*(\\S.{0,40})$");
-    private static final Pattern DATE_TEXT = Pattern.compile("^\\s*(20\\d{2}[-/.]?\\d{2}[-/.]?\\d{2})\\s*$");
-    private static final Pattern DATE_HEADING = Pattern.compile("^#{1,6}\\s+(20\\d{2}[-/.]?\\d{2}[-/.]?\\d{2}.*)$");
     private static final Pattern FENCE = Pattern.compile("^\\s*(`{3,}|~{3,})(.*)$");
     private static final Pattern TITLE_PREFIX = Pattern.compile("^(?:#{1,6}\\s+|[-*+]\\s+|>\\s*|\\d+[.、]\\s*)");
 
@@ -68,8 +68,11 @@ public final class DefaultChunker implements Chunker {
     }
 
     private List<Piece> knowledgePieces(String[] lines, boolean[] inCode, String desc, ChunkProfile profile) {
-        Map<Integer, Boundary> candidates = boundaries(lines, inCode);
-        int primary = primaryLevel(candidates.values(), profile);
+        if (profile.wholeDoc()) {
+            return List.of(wholeDoc(lines, inCode, desc));
+        }
+        Map<Integer, Boundary> candidates = boundaries(lines, inCode, profile.maxHeadingLevel());
+        int primary = primaryLevel(candidates.values());
         List<Boundary> selected = new ArrayList<>();
         for (Boundary b : candidates.values()) {
             if (b.pinned || b.level <= primary) {
@@ -91,9 +94,6 @@ public final class DefaultChunker implements Chunker {
             List<String> parentPath;
             if (b.forced) {
                 parentPath = pathOf(desc, stack);
-            } else if (b.level == KnowledgeBlock.LEVEL_DATE) {
-                stack.clear();
-                parentPath = List.of(desc);
             } else {
                 while (!stack.isEmpty() && stack.get(stack.size() - 1).level >= b.level) {
                     stack.remove(stack.size() - 1);
@@ -101,17 +101,39 @@ public final class DefaultChunker implements Chunker {
                 parentPath = pathOf(desc, stack);
                 stack.add(new Heading(b.level, b.title));
             }
-            Piece p = makePiece(lines, b.line, b.line + 1, end, b.level, b.title, b.id, b.status,
-                    parentPath, !b.forced);
+            Piece p = makePiece(lines, b.line, b.line + 1, end, b.level, b.title,
+                    b.idLine == null ? null : b.idLine.id(), b.idLine, parentPath, !b.forced);
             if (p.titled || hasText(lines, p.bodyFrom, p.end)) {
                 pieces.add(p);
             }
         }
-        return mergeShort(pieces, profile.minChars());
+        return pieces;
     }
 
-    /** 全部候选边界：标题、编号、日期条目，以及原文里已有的块 ID 行。 */
-    private static Map<Integer, Boundary> boundaries(String[] lines, boolean[] inCode) {
+    /**
+     * 日志整篇一个块：标题、编号、乃至原文里已有的 ID 行都不再切分。
+     *
+     * 身份沿用正文里第一条 ID 行，整篇合并后指向它的旧引用仍然有效；
+     * 其余 ID 行原样留在文件里（只是注释），不删也不改写正文。
+     */
+    private static Piece wholeDoc(String[] lines, boolean[] inCode, String desc) {
+        BlockIdCodec.IdLine idLine = null;
+        for (int i = 0; i < lines.length; i++) {
+            if (inCode[i]) {
+                continue;
+            }
+            Optional<BlockIdCodec.IdLine> parsed = BlockIdCodec.parse(lines[i]);
+            if (parsed.isPresent()) {
+                idLine = parsed.get();
+                break;
+            }
+        }
+        return makePiece(lines, 0, 0, lines.length - 1, KnowledgeBlock.LEVEL_FALLBACK, desc,
+                idLine == null ? null : idLine.id(), idLine, List.of(), true);
+    }
+
+    /** 全部候选边界：级别不超过上限的 ATX 标题，以及原文里已有的块 ID 行。 */
+    private static Map<Integer, Boundary> boundaries(String[] lines, boolean[] inCode, int maxHeadingLevel) {
         Map<Integer, Boundary> candidates = new TreeMap<>();
         for (int i = 0; i < lines.length; i++) {
             if (inCode[i]) {
@@ -120,17 +142,16 @@ public final class DefaultChunker implements Chunker {
             Optional<BlockIdCodec.IdLine> id = BlockIdCodec.parse(lines[i]);
             if (id.isPresent()) {
                 Boundary prev = candidates.get(i - 1);
-                if (prev != null && prev.id == null) {
-                    prev.id = id.get().id();
-                    prev.status = statusOrNull(id.get());
+                if (prev != null && prev.idLine == null) {
+                    prev.idLine = id.get();
                     // 原文里已有 ID 的块必须始终成块，否则改切分级别会让 ID 凭空消失
                     prev.pinned = true;
                 } else {
-                    candidates.put(i, Boundary.forced(i, id.get().id(), statusOrNull(id.get())));
+                    candidates.put(i, Boundary.forced(i, id.get()));
                 }
                 continue;
             }
-            Boundary b = boundary(lines, inCode, i);
+            Boundary b = boundary(lines, inCode, i, maxHeadingLevel);
             if (b != null) {
                 candidates.put(i, b);
             }
@@ -139,39 +160,30 @@ public final class DefaultChunker implements Chunker {
     }
 
     /**
-     * 这篇笔记当前的主切分级：没有标题结构时 -1，按日期切时 {@link KnowledgeBlock#LEVEL_DATE}。
+     * 这篇笔记当前的主切分级：没有标题结构时 -1。
      *
-     * 往笔记末尾追加新块时要用同一级标题。更浅的标题会把主切分级拉过去，整篇跟着重新切分；
-     * 更深的标题在按日期切的笔记里又不成边界，新内容会被并进上一条。
+     * 往笔记末尾追加新块时要用同一级标题。更浅的标题会把主切分级拉过去，整篇跟着重新切分。
      */
-    public int primaryLevel(String body, ChunkProfile profile) {
+    public int primaryLevel(String body, int maxHeadingLevel) {
         String[] lines = splitLines(body);
         if (lines.length == 0) {
             return -1;
         }
-        return primaryLevel(boundaries(lines, markCode(lines)).values(), profile);
+        return primaryLevel(boundaries(lines, markCode(lines), maxHeadingLevel).values());
     }
 
     /** 最浅且出现 ≥2 次的标题级别为主切分级；一个都不够 2 次时退而取最浅的级别。 */
-    private static int primaryLevel(Iterable<Boundary> boundaries, ChunkProfile profile) {
+    private static int primaryLevel(Iterable<Boundary> boundaries) {
         int[] counts = new int[7];
         for (Boundary b : boundaries) {
-            if (!b.forced && b.level >= 0 && b.level < counts.length) {
+            if (!b.forced && b.level >= 1 && b.level < counts.length) {
                 counts[b.level]++;
             }
         }
-        if (profile.dateFirst() && counts[KnowledgeBlock.LEVEL_DATE] > 0) {
-            return KnowledgeBlock.LEVEL_DATE;
-        }
-        // 日期条目只在没有重复标题结构时才当主切分级。知识笔记末尾混几行日期时，
-        // 若让 level 0 参与"最浅"竞争，整套标题结构都会被挤掉，全篇塌成一个兜底块。
         for (int level = 1; level < counts.length; level++) {
             if (counts[level] >= 2) {
                 return level;
             }
-        }
-        if (counts[KnowledgeBlock.LEVEL_DATE] > 0) {
-            return KnowledgeBlock.LEVEL_DATE;
         }
         for (int level = 1; level < counts.length; level++) {
             if (counts[level] > 0) {
@@ -179,20 +191,6 @@ public final class DefaultChunker implements Chunker {
             }
         }
         return -1;
-    }
-
-    private static List<Piece> mergeShort(List<Piece> pieces, int minChars) {
-        List<Piece> out = new ArrayList<>();
-        for (Piece p : pieces) {
-            if (!out.isEmpty() && !p.titled && p.body.length() < minChars) {
-                Piece prev = out.get(out.size() - 1);
-                prev.end = p.end;
-                prev.body = prev.body.isEmpty() ? p.body : prev.body + "\n" + p.body;
-            } else {
-                out.add(p);
-            }
-        }
-        return out;
     }
 
     // ==================== 索引块（二次切分） ====================
@@ -219,7 +217,7 @@ public final class DefaultChunker implements Chunker {
         int level = Integer.MAX_VALUE;
         List<Boundary> inner = new ArrayList<>();
         for (int i = parent.start + 1; i <= parent.end; i++) {
-            Boundary b = boundary(lines, inCode, i);
+            Boundary b = boundary(lines, inCode, i, ANY_HEADING_LEVEL);
             if (b != null && !b.forced && b.level >= minLevel) {
                 inner.add(b);
                 level = Math.min(level, b.level);
@@ -234,7 +232,6 @@ public final class DefaultChunker implements Chunker {
         int bodyFrom = parent.bodyFrom;
         int curLevel = parent.level;
         String curTitle = parent.title;
-        String curStatus = parent.status;
         List<String> curPath = withoutOwnTitle(parent);
         boolean curTitled = parent.titled;
         for (Boundary b : inner) {
@@ -242,7 +239,7 @@ public final class DefaultChunker implements Chunker {
                 continue;
             }
             if (hasText(lines, bodyFrom, b.line - 1)) {
-                out.add(makePiece(lines, start, bodyFrom, b.line - 1, curLevel, curTitle, null, curStatus,
+                out.add(makePiece(lines, start, bodyFrom, b.line - 1, curLevel, curTitle, null, parent.idLine,
                         curPath, curTitled));
             }
             start = b.line;
@@ -253,7 +250,7 @@ public final class DefaultChunker implements Chunker {
             curTitled = true;
         }
         if (curTitled || hasText(lines, bodyFrom, parent.end)) {
-            out.add(makePiece(lines, start, bodyFrom, parent.end, curLevel, curTitle, null, curStatus,
+            out.add(makePiece(lines, start, bodyFrom, parent.end, curLevel, curTitle, null, parent.idLine,
                     curPath, curTitled));
         }
         return out.isEmpty() ? List.of(parent) : out;
@@ -337,40 +334,32 @@ public final class DefaultChunker implements Chunker {
 
     // ==================== 边界识别 ====================
 
-    private static Boundary boundary(String[] lines, boolean[] inCode, int i) {
+    private static Boundary boundary(String[] lines, boolean[] inCode, int i, int maxHeadingLevel) {
         if (inCode[i]) {
             return null;
         }
-        String line = lines[i];
-        Matcher m = DATE_HEADING.matcher(line);
+        Matcher m = ATX.matcher(lines[i]);
         if (m.matches()) {
-            return new Boundary(i, KnowledgeBlock.LEVEL_DATE, m.group(1).trim(), false);
-        }
-        m = DATE_TEXT.matcher(line);
-        if (m.matches()) {
-            return new Boundary(i, KnowledgeBlock.LEVEL_DATE, m.group(1), false);
-        }
-        m = ATX.matcher(line);
-        if (m.matches()) {
-            return new Boundary(i, m.group(1).length(), m.group(2).trim(), false);
-        }
-        m = NUMBERED.matcher(line);
-        if (m.matches() && (i == 0 || lines[i - 1].isBlank())) {
-            int dots = (int) m.group(1).chars().filter(c -> c == '.').count();
-            return new Boundary(i, dots + 1, line.trim(), false);
+            int level = m.group(1).length();
+            if (level <= maxHeadingLevel) {
+                return new Boundary(i, level, m.group(2).trim(), false);
+            }
         }
         return null;
     }
 
-    /** 该行是否是块标题行（ATX / 日期 / 编号）。补 ID 时据此决定插在标题后还是块首前。 */
-    public static boolean isBoundaryTitle(String line, boolean previousBlank) {
+    /** 该行是否是块标题行（ATX）。补 ID 时据此决定插在标题后还是块首前。 */
+    public static boolean isBoundaryTitle(String line) {
+        return headingLevel(line) > 0;
+    }
+
+    /** ATX 标题级别（1–6）；不是标题返回 0。判断标题会不会成块还要看 {@link ChunkProfile#maxHeadingLevel()}。 */
+    public static int headingLevel(String line) {
         if (line == null) {
-            return false;
+            return 0;
         }
-        return DATE_HEADING.matcher(line).matches()
-                || DATE_TEXT.matcher(line).matches()
-                || ATX.matcher(line).matches()
-                || (previousBlank && NUMBERED.matcher(line).matches());
+        Matcher m = ATX.matcher(line);
+        return m.matches() ? m.group(1).length() : 0;
     }
 
     /** 该行是否是代码围栏的起止标记行（清洗索引文本时要整行丢掉，含语言名）。 */
@@ -407,8 +396,8 @@ public final class DefaultChunker implements Chunker {
     // ==================== 组装 ====================
 
     private static Piece makePiece(String[] lines, int start, int bodyFrom, int end, int level,
-                                   String title, String id, String status, List<String> parentPath,
-                                   boolean titled) {
+                                   String title, String id, BlockIdCodec.IdLine idLine,
+                                   List<String> parentPath, boolean titled) {
         int last = end;
         while (last > start && lines[last].isBlank()) {
             last--;
@@ -443,7 +432,7 @@ public final class DefaultChunker implements Chunker {
         p.title = realTitle;
         p.titled = titled && !realTitle.isEmpty();
         p.id = id;
-        p.status = status;
+        p.idLine = idLine;
         p.path = List.copyOf(path);
         p.body = body;
         return p;
@@ -457,7 +446,7 @@ public final class DefaultChunker implements Chunker {
         p.level = src.level;
         p.title = src.title;
         p.titled = src.titled;
-        p.status = src.status;
+        p.idLine = src.idLine;
         p.path = src.path;
         p.body = body;
         return p;
@@ -472,15 +461,35 @@ public final class DefaultChunker implements Chunker {
         return out;
     }
 
-    /** 只有标了状态的块才建 BlockMeta：draft 与 {@link BlockMeta#EMPTY} 等价，模型里不该有两种写法。 */
+    /** 只有写了治理属性的块才建 BlockMeta：缺省值与 {@link BlockMeta#EMPTY} 等价，模型里不该有两种写法。 */
     private static BlockMeta metaOf(Piece p) {
-        return p.status == null ? BlockMeta.EMPTY : new BlockMeta(null, p.status, null, null, null, null);
+        BlockIdCodec.IdLine line = p.idLine;
+        if (line == null) {
+            return BlockMeta.EMPTY;
+        }
+        String status = statusOrNull(line);
+        String sensitivity = sensOrNull(line);
+        String type = BlockIdCodec.typeOf(line);
+        String supersededBy = BlockIdCodec.supersededByOf(line);
+        String scope = BlockIdCodec.scopeOf(line);
+        List<String> sources = BlockIdCodec.sourcesOf(line);
+        Long updatedAt = BlockIdCodec.updatedAtOf(line);
+        boolean plain = status == null && sensitivity == null && type.isEmpty()
+                && supersededBy.isEmpty() && scope.isEmpty() && sources.isEmpty() && updatedAt == null;
+        return plain ? BlockMeta.EMPTY
+                : new BlockMeta(type, status, supersededBy, scope, sources, updatedAt, sensitivity);
     }
 
     /** ID 行上的状态；draft 归成 null，表示「原文没治理过这一块」。 */
     private static String statusOrNull(BlockIdCodec.IdLine line) {
         String status = BlockIdCodec.statusOf(line);
         return BlockMeta.STATUS_DRAFT.equals(status) ? null : status;
+    }
+
+    /** ID 行上的分级敏感标记；none 归成 null，与 status 同一约定。 */
+    private static String sensOrNull(BlockIdCodec.IdLine line) {
+        String level = BlockIdCodec.sensitivityOf(line);
+        return BlockMeta.SENS_NONE.equals(level) ? null : level;
     }
 
     private static String effectiveId(Piece p, String noteKey) {
@@ -547,8 +556,7 @@ public final class DefaultChunker implements Chunker {
         final int level;
         final String title;
         final boolean forced;
-        String id;
-        String status;
+        BlockIdCodec.IdLine idLine;
         boolean pinned;
 
         Boundary(int line, int level, String title, boolean forced) {
@@ -558,10 +566,9 @@ public final class DefaultChunker implements Chunker {
             this.forced = forced;
         }
 
-        static Boundary forced(int line, String id, String status) {
+        static Boundary forced(int line, BlockIdCodec.IdLine idLine) {
             Boundary b = new Boundary(line, KnowledgeBlock.LEVEL_FALLBACK, "", true);
-            b.id = id;
-            b.status = status;
+            b.idLine = idLine;
             b.pinned = true;
             return b;
         }
@@ -575,7 +582,8 @@ public final class DefaultChunker implements Chunker {
         String title = "";
         boolean titled;
         String id;
-        String status;
+        /** 所属块在原文里的 ID 行；索引子块没有自己的一行，沿用父块的治理属性。 */
+        BlockIdCodec.IdLine idLine;
         List<String> path = List.of();
         String body = "";
     }

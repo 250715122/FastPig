@@ -228,7 +228,8 @@ public class BlockCatalogTest {
 
     @Test
     public void governanceColumnsComeFromBlockMeta() throws Exception {
-        BlockMeta meta = new BlockMeta("命令", BlockMeta.STATUS_VERIFIED, "ku_bbbbbbbb", "生产", null, 1234L);
+        BlockMeta meta = new BlockMeta("命令", BlockMeta.STATUS_VERIFIED, "ku_bbbbbbbb", "生产", null, 1234L,
+                BlockMeta.SENS_MEDIUM);
         KnowledgeBlock b = new KnowledgeBlock("ku_aaaaaaaa", "mysql", "索引", 1,
                 List.of("索引"), "正文", 1, 5, null, meta);
         catalog.replaceNote("mysql", List.of(b));
@@ -236,7 +237,7 @@ public class BlockCatalogTest {
         try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("catalog.db"));
              Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT type, status, scope, superseded_by, updated_at, level,"
-                     + " start_line, end_line, content_hash FROM kb_blocks")) {
+                     + " start_line, end_line, content_hash, sensitive_level FROM kb_blocks")) {
             assertTrue(rs.next());
             assertEquals("命令", rs.getString(1));
             assertEquals("verified", rs.getString(2));
@@ -247,6 +248,68 @@ public class BlockCatalogTest {
             assertEquals(1, rs.getInt(7));
             assertEquals(5, rs.getInt(8));
             assertEquals(b.contentHash(), rs.getString(9));
+            assertEquals("medium", rs.getString(10));
         }
+        assertEquals(List.of(new BlockCatalog.SensitiveRow("ku_aaaaaaaa", "mysql", "索引", "medium")),
+                catalog.listSensitive());
+    }
+
+    @Test
+    public void charsColumnTracksBodyLength() {
+        KnowledgeBlock b = new KnowledgeBlock("ku_aaaaaaaa", "mysql", "索引", 1,
+                List.of("索引"), "一二三四五", 1, 5, null, BlockMeta.EMPTY);
+        catalog.replaceNote("mysql", List.of(b));
+
+        List<BlockCatalog.BlockRow> rows = catalog.allRows();
+        assertEquals(1, rows.size());
+        assertEquals(5, rows.get(0).chars());
+        assertEquals(1, rows.get(0).startLine());
+        assertEquals(5, rows.get(0).endLine());
+    }
+
+    @Test
+    public void allRowsCarryGovernanceAndReferenceFields() {
+        BlockMeta meta = new BlockMeta("命令", BlockMeta.STATUS_VERIFIED, "ku_bbbbbbbb", "生产",
+                List.of("ku_cccc2222", "ku_dddd3333"), 1234L, BlockMeta.SENS_MEDIUM);
+        KnowledgeBlock b = new KnowledgeBlock("ku_aaaaaaaa", "mysql", "索引", 1,
+                List.of("索引"), "正文", 1, 5, null, meta);
+        catalog.replaceNote("mysql", List.of(b));
+        catalog.replaceNote("redis", List.of(block("ku_bbbbbbbb", "redis", "持久化", 1)));
+
+        BlockCatalog.BlockRow row = catalog.allRows().stream()
+                .filter(r -> r.blockId().equals("ku_aaaaaaaa"))
+                .findFirst().orElseThrow();
+        assertEquals("命令", row.type());
+        assertEquals("verified", row.status());
+        assertEquals("生产", row.scope());
+        assertEquals("ku_bbbbbbbb", row.supersededBy());
+        assertEquals(List.of("ku_cccc2222", "ku_dddd3333"), row.sources());
+        assertEquals(1234L, row.updatedAt());
+        assertEquals("medium", row.sensitiveLevel());
+        assertEquals("mysql", row.noteKey());
+        assertEquals("索引", row.title());
+    }
+
+    /** 老库没有 sensitive_level 列：补列必须幂等，且不能把已有目录行弄丢。 */
+    @Test
+    public void oldDatabaseGetsSensitiveColumnWithoutLosingRows() throws Exception {
+        catalog.replaceNote("mysql", List.of(block("ku_aaaaaaaa", "mysql", "索引", 1)));
+        catalog.close();
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("catalog.db"));
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE legacy AS SELECT * FROM kb_blocks");
+            st.execute("DROP TABLE kb_blocks");
+            st.execute("ALTER TABLE legacy RENAME TO kb_blocks");
+            st.execute("CREATE INDEX idx_kb_blocks_note ON kb_blocks(note_key)");
+        }
+
+        catalog = new BlockCatalog(tempDir.resolve("catalog.db").toString());
+        assertEquals(Map.of("mysql", 1), catalog.countByNote(), "补列不该动已有行");
+        assertTrue(catalog.listSensitive().isEmpty(), "老行的新列留空，等下一次保存写值");
+
+        catalog.replaceNote("mysql", List.of(block("ku_aaaaaaaa", "mysql", "索引", 1)));
+        catalog.close();
+        catalog = new BlockCatalog(tempDir.resolve("catalog.db").toString());
+        assertEquals(Map.of("mysql", 1), catalog.countByNote(), "第二次打开不该再补一次列");
     }
 }

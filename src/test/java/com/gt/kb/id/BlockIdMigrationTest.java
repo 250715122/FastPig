@@ -27,7 +27,7 @@ public class BlockIdMigrationTest {
     @TempDir
     Path tempDir;
 
-    private static final ChunkProfile PROFILE = new ChunkProfile(false, 1500, 800, 100, 30);
+    private static final ChunkProfile PROFILE = new ChunkProfile(false, 1500, 800, 100, 1);
     private static final DefaultChunker CHUNKER = new DefaultChunker();
 
     private Path notesDir() {
@@ -210,16 +210,19 @@ public class BlockIdMigrationTest {
     }
 
     @Test
-    public void logNoteIsChunkedByDate() throws IOException {
+    public void logNoteIsOneWholeBlock() throws IOException {
         Path folder = note("daily", "2024-05-01\n\n今天甲。\n\n2024-05-02\n\n今天乙。\n");
         setFrontMatter(folder, "noteType: \"知识\"", "noteType: \"日志\"");
         BlockIdMigration.Summary s = BlockIdMigration.run(notesDir(), true);
-        assertEquals(2, s.blocks());
-        assertEquals(2, s.assigned());
+        assertEquals(1, s.blocks());
+        assertEquals(1, s.assigned());
 
         List<KnowledgeBlock> blocks = CHUNKER.chunk("daily", "daily笔记", bodyOf(read(folder)),
-                new ChunkProfile(true, 1500, 800, 100, 30));
-        assertEquals(List.of("2024-05-01", "2024-05-02"), blocks.stream().map(KnowledgeBlock::title).toList());
+                new ChunkProfile(true, 1500, 800, 100, 1));
+        assertEquals(1, blocks.size());
+        assertEquals("daily笔记", blocks.get(0).title());
+        assertTrue(blocks.get(0).body().contains("今天甲。"));
+        assertTrue(blocks.get(0).body().contains("今天乙。"));
     }
 
     @Test
