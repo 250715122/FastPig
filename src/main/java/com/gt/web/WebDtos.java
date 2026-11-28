@@ -92,7 +92,32 @@ public final class WebDtos {
     public record BlockDetail(String blockId, String noteKey, String title, int level,
                               List<String> path, String body, int startLine, int endLine,
                               String status, String file, int fileStartLine, int fileEndLine,
-                              boolean secret, String author, boolean aiWritable) {
+                              boolean secret, String author, boolean aiWritable, String sensitivity,
+                              String type, String scope, String supersededBy, List<String> sources) {
+    }
+
+    /** 块治理属性的一次性修改；字段传 null 表示不改，传空串/空列表表示摘掉该属性。 */
+    public static final class BlockAttrsRequest {
+        public String type;
+        public String scope;
+        public String supersededBy;
+        public List<String> sources;
+    }
+
+    /** 回滚到某个历史版本；只想恢复正文时 historyId 就是历史列表里的那一行。 */
+    public static final class BlockRollbackRequest {
+        public long historyId;
+    }
+
+    /** 块的一版历史正文快照。 */
+    public record BlockHistoryEntry(long id, String blockId, String noteKey, long savedAt,
+                                    int noteVersion, String title, String body, String type,
+                                    String status, String scope, String supersededBy,
+                                    List<String> sources, String sensitivity) {
+    }
+
+    public record BlockRollbackOutcome(boolean changed, String noteKey, String blockId,
+                                       int version, String title, String message) {
     }
 
     public record Suggestion(String key, String desc, String domain, String topic,
@@ -102,13 +127,24 @@ public final class WebDtos {
     public record SearchHit(
             String docId, String noteKey, String noteDesc, String blockId,
             String h1Title, String sectionTitle, String path, int startLine,
-            String content, String status, long updatedAt, List<String> channels, float score) {
+            String content, String status, String supersededBy, String scope, List<String> sources,
+            long updatedAt, List<String> channels, float score,
+            /** 命中来源：local=本机知识库，其余是 kb.sources 里挂载的只读知识源别名。 */
+            String source) {
     }
 
     public record SearchResponse(
             String query, String tier, List<SearchHit> hits, int total, long tookMs,
             boolean available, String message, Map<String, Double> weights,
             int topK, int candidates, int perNoteQuota, boolean fullBody) {
+    }
+
+    /** 点开一条检索结果时回传，用于「热门但未验证」的策展统计。 */
+    public static final class PickRequest {
+        public String blockId;
+        public String noteKey;
+        public String query;
+        public String tier;
     }
 
     public record TaxonomyTopic(String name, List<String> aliases) {
@@ -123,12 +159,24 @@ public final class WebDtos {
 
     public record ConfigItem(String key, String label, String category, String categoryLabel,
                              String value, String def, String type, Number min, Number max,
-                             boolean needsReindex) {
+                             boolean needsReindex, boolean secret) {
     }
 
+    /**
+     * 设置页数据。
+     *
+     * 主密码的 salt/verifier 不在这里：任何一枚登录会话拉一次 /api/config 就能拿到 verifier，
+     * 等于白送一个「猜主密码猜对了没有」的离线判据。改由 /api/master/params 与 /api/master/verify
+     * 两条专门接口承担，浏览器仍然只在本地派生。
+     */
     public record ConfigResponse(List<ConfigItem> items, List<String> categories,
-                                 boolean masterPasswordSet, String masterSalt, String masterVerifier,
+                                 boolean masterPasswordSet,
                                  Map<String, Object> web, Map<String, Object> index) {
+    }
+
+    public static final class PasswordChangeRequest {
+        public String currentPassword;
+        public String newPassword;
     }
 
     public record SyncStatus(boolean enabled, boolean configured, String provider, String remotePath,
@@ -151,6 +199,21 @@ public final class WebDtos {
     public record OkResponse(boolean ok, String message) {
     }
 
+    // ==================== 知识库体检 ====================
+
+    /** 一条可跳转的发现：块级条目带 blockId/startLine，笔记级条目只有 noteKey。 */
+    public record HealthFinding(String blockId, String noteKey, String title, int startLine,
+                                String otherBlockId, String otherNoteKey, String otherTitle, String detail) {
+    }
+
+    public record HealthSection(String key, String title, String summary, List<HealthFinding> findings) {
+    }
+
+    /** 体检结果；file 是落盘路径字符串（没有写出时为空），markdown 供直接预览/复制。 */
+    public record HealthReport(String generatedAt, String file, String markdown, int notes, int blocks,
+                               List<HealthSection> sections) {
+    }
+
     // ==================== AI 作用域 ====================
 
     /**
@@ -159,7 +222,7 @@ public final class WebDtos {
      */
     public record AiBlock(String blockId, String noteKey, String noteDesc, String title, List<String> path,
                           String body, String status, String author, int startLine, int endLine,
-                          String domain, String topic, long updatedAt, boolean writable) {
+                          String domain, String topic, long updatedAt, boolean writable, String source) {
     }
 
     /** 块清单里的一项，不含正文。 */

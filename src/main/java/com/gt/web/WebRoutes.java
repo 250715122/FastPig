@@ -7,9 +7,14 @@ import com.gt.mcp.McpServer;
 import com.gt.web.WebDtos.AiAppendRequest;
 import com.gt.web.WebDtos.AiGrantRequest;
 import com.gt.web.WebDtos.AiUpdateRequest;
+import com.gt.web.WebDtos.BlockAttrsRequest;
+import com.gt.web.WebDtos.BlockRollbackRequest;
 import com.gt.web.WebDtos.ConfigRequest;
 import com.gt.web.WebDtos.LoginRequest;
+import com.gt.web.WebDtos.MasterVerifyRequest;
 import com.gt.web.WebDtos.OkResponse;
+import com.gt.web.WebDtos.PasswordChangeRequest;
+import com.gt.web.WebDtos.PickRequest;
 import com.gt.web.WebDtos.SaveRequest;
 import com.gt.web.WebDtos.WebException;
 import com.sun.net.httpserver.HttpExchange;
@@ -51,6 +56,7 @@ public final class WebRoutes {
             out.put("setupRequired", ctx.auth().setupRequired());
             out.put("loopback", ctx.auth().isLoopback(ex));
             out.put("masterPasswordSet", AppConfig.getInstance().isMasterPasswordSet());
+            out.put("passwordMinLength", WebAuth.minPasswordLength());
             WebHttp.json(ex, 200, out);
         });
 
@@ -59,20 +65,20 @@ public final class WebRoutes {
             ctx.auth().setupPassword(ex, WebAuth.charsOf(req.password));
             String token = ctx.auth().login(ex, WebAuth.charsOf(req.password));
             ex.getResponseHeaders().add("Set-Cookie",
-                    ctx.auth().cookieHeader(token, ttlSeconds()));
+                    ctx.auth().cookieHeader(ex, token, ttlSeconds()));
             WebHttp.json(ex, 200, new OkResponse(true, "登录口令已设置"));
         });
 
         router.post("/api/auth/login", (ex, p) -> {
             LoginRequest req = WebHttp.bodyAs(ex, LoginRequest.class);
             String token = ctx.auth().login(ex, WebAuth.charsOf(req.password));
-            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().cookieHeader(token, ttlSeconds()));
+            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().cookieHeader(ex, token, ttlSeconds()));
             WebHttp.json(ex, 200, new OkResponse(true, "登录成功"));
         });
 
         router.post("/api/auth/logout", (ex, p) -> {
             ctx.auth().logout(WebHttp.cookies(ex).get(WebAuth.COOKIE));
-            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().expiredCookieHeader());
+            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().expiredCookieHeader(ex));
             WebHttp.json(ex, 200, new OkResponse(true, "已退出"));
         });
 
@@ -124,13 +130,34 @@ public final class WebRoutes {
 
         // ===== 块 / 目录 / 分类 =====
         router.get("/api/blocks/{blockId}", (ex, p) -> WebHttp.json(ex, 200, ctx.block(p.get("blockId"))));
-        router.post("/api/blocks/{blockId}/sensitivity", (ex, p) -> WebHttp.json(ex, 200,
-                ctx.setBlockSensitivity(p.get("blockId"),
-                        !"false".equalsIgnoreCase(WebHttp.param(ex, "secret", "true")))));
+        router.post("/api/blocks/{blockId}/sensitivity", (ex, p) -> {
+            String level = WebHttp.param(ex, "level", "");
+            WebHttp.json(ex, 200, level.isEmpty()
+                    ? ctx.setBlockSensitivity(p.get("blockId"),
+                            !"false".equalsIgnoreCase(WebHttp.param(ex, "secret", "true")))
+                    : ctx.setBlockSensitivityLevel(p.get("blockId"), level));
+        });
+        router.get("/api/notes/{key}/sensitive-scan", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.scanSensitive(p.get("key"))));
         router.post("/api/blocks/{blockId}/status", (ex, p) -> WebHttp.json(ex, 200,
                 ctx.setBlockStatus(p.get("blockId"), WebHttp.param(ex, "status", ""))));
+        router.post("/api/blocks/{blockId}/attrs", (ex, p) -> {
+            BlockAttrsRequest req = WebHttp.bodyAs(ex, BlockAttrsRequest.class);
+            WebHttp.json(ex, 200, ctx.setBlockAttributes(p.get("blockId"), req));
+        });
+        router.get("/api/blocks/{blockId}/history", (ex, p) ->
+                WebHttp.json(ex, 200, ctx.blockHistory(p.get("blockId"))));
+        router.post("/api/blocks/{blockId}/rollback", (ex, p) -> {
+            BlockRollbackRequest req = WebHttp.bodyAs(ex, BlockRollbackRequest.class);
+            WebHttp.json(ex, 200, ctx.rollbackBlock(p.get("blockId"), req.historyId));
+        });
         router.get("/api/tree", (ex, p) -> WebHttp.json(ex, 200, ctx.tree()));
         router.get("/api/taxonomy", (ex, p) -> WebHttp.json(ex, 200, ctx.taxonomyDto()));
+
+        // ===== 知识库体检 =====
+        // 报告带全库块标题与分布，只给登录会话；agent 令牌进不了 /api/kb/。
+        router.get("/api/kb/health", (ex, p) -> WebHttp.json(ex, 200, ctx.kbHealth()));
+        router.post("/api/kb/health", (ex, p) -> WebHttp.json(ex, 200, ctx.generateKbHealth()));
 
         // ===== AI 写入授权（只给登录会话：agent 不能给自己发权限，所以刻意不放在 /api/ai/ 下） =====
         router.get("/api/kb/ai-grants", (ex, p) -> WebHttp.json(ex, 200, ctx.aiGrants()));
@@ -146,21 +173,38 @@ public final class WebRoutes {
             Map<String, String> q = WebHttp.query(ex);
             WebHttp.json(ex, 200, ctx.search(q.get("q"), q.getOrDefault("tier", "human"), q));
         });
+        router.post("/api/search/pick", (ex, p) -> {
+            PickRequest req = WebHttp.bodyAs(ex, PickRequest.class);
+            WebHttp.json(ex, 200, ctx.recordPick(req));
+        });
         router.get("/api/suggest", (ex, p) -> WebHttp.json(ex, 200, ctx.suggest(WebHttp.param(ex, "prefix", ""))));
         router.get("/api/suggest-blocks", (ex, p) ->
                 WebHttp.json(ex, 200, ctx.suggestBlocks(WebHttp.param(ex, "q", ""))));
 
         // ===== 配置 / 同步 / 索引 =====
         router.get("/api/config", (ex, p) -> WebHttp.json(ex, 200, ctx.config()));
+        // 机密项在 /api/config 里只剩掩码，真值单独取；agent 令牌进不了这条（不在 WebMain 白名单里）。
+        router.get("/api/config/secret", (ex, p) -> WebHttp.json(ex, 200,
+                ctx.revealSecret(WebHttp.param(ex, "key", ""))));
         router.put("/api/config", (ex, p) -> {
             ConfigRequest req = WebHttp.bodyAs(ex, ConfigRequest.class);
             WebHttp.json(ex, 200, Map.of("ok", true, "needsReindex", ctx.updateConfig(req)));
         });
+
+        // ===== 主密码 =====
+        // 盐值与「派生出的校验值对不对」各走一条：/api/config 不再带出校验值，
+        // 免得任何一个已登录的标签页都能顺手拉走一份离线爆破的判据。
+        router.get("/api/master/params", (ex, p) -> WebHttp.json(ex, 200, ctx.masterParams()));
+        router.post("/api/master/verify", (ex, p) -> {
+            MasterVerifyRequest req = WebHttp.bodyAs(ex, MasterVerifyRequest.class);
+            WebHttp.json(ex, 200, ctx.masterVerify(req.verifier));
+        });
+
         router.post("/api/auth/password", (ex, p) -> {
-            LoginRequest req = WebHttp.bodyAs(ex, LoginRequest.class);
-            ctx.auth().resetPassword(WebAuth.charsOf(req.password));
-            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().expiredCookieHeader());
-            WebHttp.json(ex, 200, new OkResponse(true, "登录口令已重置，请重新登录"));
+            PasswordChangeRequest req = WebHttp.bodyAs(ex, PasswordChangeRequest.class);
+            ctx.auth().changePassword(ex, WebAuth.charsOf(req.currentPassword), WebAuth.charsOf(req.newPassword));
+            ex.getResponseHeaders().add("Set-Cookie", ctx.auth().expiredCookieHeader(ex));
+            WebHttp.json(ex, 200, new OkResponse(true, "登录口令已修改，请用新口令重新登录"));
         });
 
         router.get("/api/sync/status", (ex, p) -> WebHttp.json(ex, 200, ctx.syncStatus()));

@@ -193,7 +193,26 @@ public final class WebHttp {
      */
     public static boolean isProxied(HttpExchange ex) {
         Headers h = ex.getRequestHeaders();
-        return h.containsKey("X-Forwarded-For") || h.containsKey("X-Real-IP") || h.containsKey("Forwarded");
+        return h.containsKey("X-Forwarded-For") || h.containsKey("X-Real-IP") || h.containsKey("Forwarded")
+                || h.containsKey("CF-Connecting-IP");
+    }
+
+    /**
+     * 这次请求在代理侧是否已经走 TLS，决定会话 cookie 要不要带 Secure。
+     *
+     * 信任边界与 clientIp 一致：只采信回环对端送来的 X-Forwarded-Proto。
+     * 本服务自己永远是明文 HTTP，TLS 只可能终止在本机反向代理（或 cloudflared）上；
+     * 外部直连的伪造头一律忽略——它只会让 cookie 变成不发出去，不该由攻击者决定。
+     */
+    public static boolean isProxiedTls(HttpExchange ex) {
+        if (!ex.getRemoteAddress().getAddress().isLoopbackAddress()) {
+            return false;
+        }
+        String proto = ex.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        if (proto == null) {
+            return false;
+        }
+        return proto.split(",")[0].strip().equalsIgnoreCase("https");
     }
 
     /**
@@ -214,8 +233,12 @@ public final class WebHttp {
         return peer.getHostAddress();
     }
 
-    /** 依次试 X-Real-IP、X-Forwarded-For 最左一跳、Forwarded 的 for=；都拿不到合法 IP 就返回 null。 */
+    /** 依次试 CF-Connecting-IP、X-Real-IP、X-Forwarded-For 最左一跳、Forwarded 的 for=；都拿不到合法 IP 就返回 null。 */
     private static String forwardedClient(Headers h) {
+        String cf = saneIp(h.getFirst("CF-Connecting-IP"));
+        if (cf != null) {
+            return cf;
+        }
         String real = saneIp(h.getFirst("X-Real-IP"));
         if (real != null) {
             return real;

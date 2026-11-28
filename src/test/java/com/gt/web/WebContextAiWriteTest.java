@@ -48,7 +48,7 @@ class WebContextAiWriteTest {
     /** 部署与账号是人写的（ID 行不带 author），调优是 AI 沉淀的（author=ai）。 */
     private static final String BODY = "# 部署\n<!-- ku:aaaaaaaa -->\n\n先装包，再核对依赖与端口，最后跑一次连通性验证。\n\n"
             + "# 调优\n<!-- ku:bbbbbbbb author=ai -->\n\n连接池上限按核数配，别照抄默认值，压测之后再定下来。\n\n"
-            + "# 账号\n<!-- ku:cccccccc -->\n\n口令是 hunter7，不要写进公开仓库，也不要贴进聊天窗口。\n";
+            + "# 账号\n<!-- ku:cccccccc -->\n\n值班账号 hunter7，不要写进公开仓库，也不要贴进聊天窗口。\n";
 
     private static final String HUMAN_ID = "ku_aaaaaaaa";
     private static final String AI_ID = "ku_bbbbbbbb";
@@ -59,7 +59,7 @@ class WebContextAiWriteTest {
     private static final String SAVED = BODY.stripTrailing();
 
     private static final List<ConfigKeys> KEYS = List.of(
-            ConfigKeys.MCP_WRITE_ENABLED, ConfigKeys.KB_ID_AUTO_ASSIGN, ConfigKeys.KB_CHUNK_MIN_CHARS,
+            ConfigKeys.MCP_WRITE_ENABLED, ConfigKeys.KB_ID_AUTO_ASSIGN, ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL,
             ConfigKeys.KB_AI_WRITE_AI_OWN, ConfigKeys.KB_AI_WRITE_HUMAN, ConfigKeys.KB_AI_APPEND_DIRECT,
             ConfigKeys.KB_AI_GRANTS_ENABLED, ConfigKeys.KB_AI_GRANT_TTL_DAYS, ConfigKeys.KB_AI_WRITE_MAX_CHARS);
 
@@ -181,7 +181,7 @@ class WebContextAiWriteTest {
         assertTrue(b.writable());
         assertEquals(BlockIdCodec.AUTHOR_AI, BlockAuthor.of(body("mysql"), AI_ID));
         assertEquals(sibling, ctx.aiBlock(HUMAN_ID).body(), "只动这一块");
-        assertTrue(body("mysql").contains("口令是 hunter7"), "别的块正文没被卷进来");
+        assertTrue(body("mysql").contains("值班账号 hunter7"), "别的块正文没被卷进来");
     }
 
     @Test
@@ -454,21 +454,23 @@ class WebContextAiWriteTest {
         String text = body("mysql");
         assertTrue(text.contains("# 部署步骤\n"), "级别该跟着原来的一级标题: " + text);
         assertFalse(text.contains("## 部署步骤"));
-        assertTrue(text.contains("<!-- ku:aaaaaaaa -->"));
+        // 保存路径会给内容变化的块补 upd=，ID 与作者等身份属性必须保留
+        String idLine = text.lines().filter(l -> l.contains("ku:aaaaaaaa")).findFirst().orElse("");
+        assertTrue(idLine.startsWith("<!-- ku:aaaaaaaa"), "ID 行不能被改写抹掉: " + text);
         assertEquals("部署步骤", ctx.aiBlock(HUMAN_ID).title());
         assertEquals(NEW_BODY, ctx.aiBlock(HUMAN_ID).body());
     }
 
     @Test
-    @DisplayName("短块被并进前一块时拒绝整段改写：一个跨度里躺着两条 ID 行，改了会抹掉别的块身份")
+    @DisplayName("整篇一个块里躺着两条 ID 行时拒绝整段改写：改了会抹掉别的块身份")
     void mergedSpanRefusesRewrite() {
         enableWrite();
-        note("merged", NoteDto.VISIBILITY_AI, "数据库", "MySQL", "知识",
+        note("merged", NoteDto.VISIBILITY_AI, "数据库", "MySQL", NoteDto.TYPE_LOG,
                 "# 主块\n<!-- ku:dddddddd -->\n\n这里是一段足够长的正文，超过三十个字，所以主块自己不会被合并掉。\n\n"
                         + "<!-- ku:eeeeeeee -->\n\n短。\n");
         grantNote("merged");
         List<BlockSummary> blocks = ctx.blocks("merged");
-        assertEquals(1, blocks.size(), "前提：短块被并进主块，只剩一块 " + blocks);
+        assertEquals(1, blocks.size(), "前提：日志整篇一块，跨度里含着两条 ID 行 " + blocks);
         assertEquals("ku_dddddddd", blocks.get(0).blockId());
 
         WebException e = expect(409, () -> ctx.aiUpdateBlock(ACTOR, "ku_dddddddd", null, NEW_BODY));
@@ -513,6 +515,25 @@ class WebContextAiWriteTest {
         assertTrue(b.body().contains("来源：会话结论"));
         assertEquals(4, ctx.aiBlocks("mysql").size());
         assertEquals("written", ctx.aiUpdateBlock(ACTOR, out.blockId(), null, "再改一版").state());
+    }
+
+    @Test
+    @DisplayName("追加时 scope 与块 ID 来源写成 ID 行属性；自由文本来源只留在脚注")
+    void appendWritesStructuredScopeAndBlockSources() {
+        enableWrite();
+        grantNote("mysql");
+
+        AiWriteOutcome out = ctx.aiAppendBlock(ACTOR, "mysql", "数据库", "MySQL", "新结论", NEW_BODY,
+                "生产 MySQL 8.0", List.of("ku:aaaaaaaa", "会话结论"));
+
+        String text = body("mysql");
+        assertTrue(text.contains("author=ai"), text);
+        assertTrue(text.contains("scope=\"生产 MySQL 8.0\""), text);
+        assertTrue(text.contains("src=ku_aaaaaaaa"), text);
+        assertFalse(text.contains("src=ku_aaaaaaaa,会话结论"), "自由文本不能混进 src=：" + text);
+        assertTrue(text.contains("来源：ku:aaaaaaaa、会话结论"), "叙述性来源仍要给人看: " + text);
+        assertEquals(List.of(HUMAN_ID), ctx.block(out.blockId()).sources());
+        assertEquals("生产 MySQL 8.0", ctx.block(out.blockId()).scope());
     }
 
     @Test

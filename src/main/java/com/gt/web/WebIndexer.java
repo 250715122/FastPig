@@ -370,6 +370,11 @@ public final class WebIndexer implements AutoCloseable {
         return service != null && service.isAvailable();
     }
 
+    /** 健康报告/近重复检查用：索引里已存的向量。索引不可用时返回空表，报告降级跳过那项检查。 */
+    public List<com.gt.kb.model.BlockVector> allVectors() {
+        return service == null ? List.of() : service.allVectors();
+    }
+
     /** 写锁在别的进程手里：能搜、能落盘笔记，但差量索引会被跳过。 */
     public boolean isReadOnly() {
         return service != null && service.isReadOnly();

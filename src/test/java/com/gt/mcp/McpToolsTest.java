@@ -5,6 +5,7 @@ import com.google.gson.JsonParser;
 import com.gt.AppConfig;
 import com.gt.NoteDto;
 import com.gt.config.ConfigKeys;
+import com.gt.kb.SnapshotExporter;
 import com.gt.kb.id.BlockIdCodec;
 import com.gt.kb.model.BlockSummary;
 import com.gt.kb.repo.SearchLog;
@@ -17,6 +18,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -306,5 +309,43 @@ class McpToolsTest {
         assertEquals(BlockIdCodec.AUTHOR_AI, b.get("author").getAsString());
         assertTrue(b.get("body").getAsString().contains("先看慢日志"));
         assertEquals(List.of(), ctx.inbox().list());
+    }
+
+    // ==================== 跨项目挂载源 ====================
+
+    @Test
+    @DisplayName("挂载源的命中标 source、能按 cite 取回，写入工具一律拒绝")
+    void mountedSourceIsLabelledAndReadOnly() throws Exception {
+        Path snap = tempDir.resolve("shared-snap");
+        Files.createDirectories(snap);
+        Files.writeString(snap.resolve(SnapshotExporter.BLOCKS),
+                "{\"blockId\":\"ku_aaaa6666\",\"noteKey\":\"extnote\",\"noteDesc\":\"外部笔记\","
+                        + "\"title\":\"外部连接池\",\"breadcrumb\":\"外部笔记 > 外部连接池\",\"status\":\"draft\","
+                        + "\"domain\":\"数据库\",\"topic\":\"MySQL\",\"type\":\"知识\",\"layer\":\"curated\","
+                        + "\"source\":\"notes/extnote/note.md\",\"startLine\":1,\"endLine\":9,"
+                        + "\"body\":\"外部项目的连接池按核数配，压测后再定上限。\"}\n",
+                StandardCharsets.UTF_8);
+        String sourcesSnapshot = AppConfig.getInstance().getString(ConfigKeys.KB_SOURCES.key);
+        AppConfig.getInstance().set(ConfigKeys.KB_SOURCES, "shared=" + snap);
+        try {
+            JsonObject found = ok("kb_search", "{\"query\":\"连接池\"}");
+            assertTrue(found.get("available").getAsBoolean(), "本地索引没起，但外部源有命中");
+            assertEquals(1, found.get("total").getAsInt(), found.toString());
+            JsonObject hit = found.getAsJsonArray("hits").get(0).getAsJsonObject();
+            assertEquals("shared", hit.get("source").getAsString());
+            assertEquals("ku:aaaa6666", hit.get("cite").getAsString());
+            assertTrue(hit.get("content").getAsString().contains("压测后再定"), hit.toString());
+
+            JsonObject block = ok("kb_get_block", "{\"id\":\"ku:aaaa6666\"}");
+            assertEquals("shared", block.get("source").getAsString());
+            assertFalse(block.get("writable").getAsBoolean(), "外部项目的块只能由那边的人改");
+            assertTrue(block.get("body").getAsString().contains("外部项目"), block.toString());
+
+            AppConfig.getInstance().set(ConfigKeys.MCP_WRITE_ENABLED, "true");
+            assertTrue(fails("kb_feedback", "{\"blockId\":\"ku:aaaa6666\",\"verdict\":\"wrong\"}")
+                    .contains("只读知识源"));
+        } finally {
+            AppConfig.getInstance().set(ConfigKeys.KB_SOURCES, sourcesSnapshot);
+        }
     }
 }

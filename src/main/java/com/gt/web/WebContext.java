@@ -12,21 +12,30 @@ import com.gt.kb.chunk.ChunkProfile;
 import com.gt.kb.chunk.DefaultChunker;
 import com.gt.kb.chunk.IndexBlocks;
 import com.gt.kb.govern.AiWriteGrants;
+import com.gt.kb.govern.KbHealthReport;
+import com.gt.kb.govern.SensitiveMask;
+import com.gt.kb.govern.SensitiveRules;
+import com.gt.kb.govern.SensitiveScanner;
+import com.gt.kb.id.BlockAttributes;
 import com.gt.kb.id.BlockAuthor;
 import com.gt.kb.id.BlockIdAssigner;
 import com.gt.kb.id.BlockIdCodec;
 import com.gt.kb.id.BlockIdGenerator;
 import com.gt.kb.id.BlockSensitivity;
 import com.gt.kb.id.BlockStatus;
+import com.gt.kb.text.BlockSpanEditor;
 import com.gt.kb.model.BlockMeta;
 import com.gt.kb.model.BlockSummary;
+import com.gt.kb.model.BlockVector;
 import com.gt.kb.model.KnowledgeBlock;
 import com.gt.kb.repo.AiInbox;
+import com.gt.kb.repo.BlockCatalog;
 import com.gt.kb.repo.BlockLocation;
 import com.gt.kb.repo.SearchLog;
 import com.gt.kb.search.BlockPrefixQuery;
 import com.gt.kb.search.SearchFilter;
 import com.gt.kb.search.SearchProfile;
+import com.gt.kb.source.MountedSources;
 import com.gt.service.NoteService;
 import com.gt.storage.NoteFileStorage;
 import com.gt.vector.EmbeddingService;
@@ -40,16 +49,23 @@ import com.gt.web.WebDtos.AiTopics;
 import com.gt.web.WebDtos.AiWriteOutcome;
 import com.gt.web.WebDtos.AiWritePolicy;
 import com.gt.web.WebDtos.AssetOutcome;
+import com.gt.web.WebDtos.BlockAttrsRequest;
 import com.gt.web.WebDtos.BlockDetail;
+import com.gt.web.WebDtos.BlockHistoryEntry;
+import com.gt.web.WebDtos.BlockRollbackOutcome;
 import com.gt.web.WebDtos.ConfigItem;
 import com.gt.web.WebDtos.ConfigRequest;
 import com.gt.web.WebDtos.ConfigResponse;
 import com.gt.web.WebDtos.CryptoPayload;
 import com.gt.web.WebDtos.DeleteOutcome;
 import com.gt.web.WebDtos.GuessResult;
+import com.gt.web.WebDtos.HealthFinding;
+import com.gt.web.WebDtos.HealthReport;
+import com.gt.web.WebDtos.HealthSection;
 import com.gt.web.WebDtos.NoteDetail;
 import com.gt.web.WebDtos.NoteMeta;
 import com.gt.web.WebDtos.OkResponse;
+import com.gt.web.WebDtos.PickRequest;
 import com.gt.web.WebDtos.ProposalView;
 import com.gt.web.WebDtos.SaveOutcome;
 import com.gt.web.WebDtos.SaveRequest;
@@ -66,11 +82,14 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -92,6 +111,11 @@ public final class WebContext implements AutoCloseable {
     private static final Logger logger = LogManager.getLogger(WebContext.class);
     private static final long UNDO_MILLIS = 60_000L;
     private static final Set<String> EXTRA_WRITABLE_KEYS = Set.of("vector.provider");
+    /** 笔记与块共用的类型词表；块上留空表示继承所属笔记的 noteType。 */
+    private static final List<String> NOTE_TYPES = NoteDto.NOTE_TYPES;
+
+    /** 值要遮蔽的配置项：/api/config 只给掩码，真值走 /api/config/secret 逐条取回。 */
+    private static final Set<ConfigKeys> SECRET_KEYS = Set.of(ConfigKeys.MCP_TOKEN);
 
     private final Path baseDir;
     private final NoteRepository repository;
@@ -103,8 +127,14 @@ public final class WebContext implements AutoCloseable {
     private final WebAuth auth = new WebAuth();
     private final AiInbox inbox;
     private final AiWriteGrants grants;
+    /** 挂载的只读知识源（kb.sources），只有 AI 档位检索会合并它们。 */
+    private final MountedSources mountedSources = new MountedSources();
     private final Object writeLock = new Object();
+    private final Object healthLock = new Object();
     private final long startedAt = System.currentTimeMillis();
+
+    private static final long DAY_MS = 86_400_000L;
+    private volatile HealthReport cachedHealth;
 
     private volatile String lastSyncMessage = "尚未同步";
     private volatile long lastSyncAt;
@@ -176,6 +206,11 @@ public final class WebContext implements AutoCloseable {
             if (n.key == null || n.key.isBlank()) {
                 continue;
             }
+            // all 聚合已退役成派生视图：它不该再出现在笔记列表里；
+            // 回收站不过滤，旧副本仍可在网页上找回。
+            if (!includeDeleted && KbDirectory.AGGREGATE_KEY.equals(n.key)) {
+                continue;
+            }
             out.add(metaOf(n, counts.getOrDefault(n.key, 0)));
         }
         out.sort(Comparator.comparing(NoteMeta::key));
@@ -192,6 +227,9 @@ public final class WebContext implements AutoCloseable {
 
     public SaveOutcome createNote(SaveRequest req) {
         String key = requireKey(req.key);
+        if (KbDirectory.AGGREGATE_KEY.equals(key)) {
+            throw new WebException(409, "「all」已退役为知识库目录，不能再用作快捷命令");
+        }
         synchronized (writeLock) {
             if (repository.findByKey(key) != null) {
                 throw new WebException(409, "快捷命令已存在: " + key);
@@ -221,6 +259,9 @@ public final class WebContext implements AutoCloseable {
     }
 
     public SaveOutcome saveNote(String key, SaveRequest req) {
+        if (KbDirectory.AGGREGATE_KEY.equals(key)) {
+            throw new WebException(410, "「all」已退役为知识库目录，不再可编辑");
+        }
         synchronized (writeLock) {
             NoteDto note = service.loadByKey(key);
             if (note == null) {
@@ -326,7 +367,10 @@ public final class WebContext implements AutoCloseable {
                 loc == null ? null : baseDir.relativize(loc.file()).toString().replace('\\', '/'),
                 loc == null ? 0 : loc.startLine(), loc == null ? 0 : loc.endLine(),
                 BlockSensitivity.isSecret(body, blockId), author,
-                note != null && canWrite(note, block.id(), author));
+                note != null && canWrite(note, block.id(), author),
+                BlockSensitivity.levelOf(body, blockId),
+                block.meta().type(), block.meta().scope(),
+                block.meta().supersededBy(), block.meta().sources());
     }
 
     /**
@@ -337,6 +381,37 @@ public final class WebContext implements AutoCloseable {
      */
     public BlockDetail setBlockSensitivity(String blockId, boolean secret) {
         return patchBlockIdLine(blockId, body -> BlockSensitivity.apply(body, blockId, secret));
+    }
+
+    /**
+     * 设一个知识块的分级敏感度：none/medium/high。
+     *
+     * high 立刻退出 AI 档位但人照常搜得到，medium 在 AI 出口打码。secret 更强，
+     * 已标 secret 的块不会被分级覆盖或摘除（见 {@link BlockIdCodec#withSensitivity}）。
+     */
+    public BlockDetail setBlockSensitivityLevel(String blockId, String level) {
+        String wanted = level == null ? "" : level.strip().toLowerCase(Locale.ROOT);
+        if (!BlockMeta.SENS_NONE.equals(wanted) && !BlockMeta.SENS_MEDIUM.equals(wanted)
+                && !BlockMeta.SENS_HIGH.equals(wanted)) {
+            throw new WebException(400, "分级敏感度只认 none/medium/high，收到 " + level);
+        }
+        return patchBlockIdLine(blockId, body -> BlockSensitivity.applyLevel(body, blockId, wanted));
+    }
+
+    /**
+     * 只读扫描一篇笔记：报出命中规则的块、现有标记、以及两者取更强后的生效级别。
+     *
+     * 刻意不落盘——「扫出来」和「写进笔记」是两件事，后者要人看过清单再决定。
+     * 命中样例已打码，所以这份报告本身可以安全地显示或贴进工单。
+     */
+    public List<SensitiveScanner.Finding> scanSensitive(String noteKey) {
+        NoteDto note = service.loadByKey(noteKey);
+        if (note == null) {
+            throw new WebException(404, "笔记不存在: " + noteKey);
+        }
+        String body = note.bodyMd == null ? "" : note.bodyMd;
+        return SensitiveScanner.scan(note.key, IndexBlocks.descOf(note), body,
+                ChunkProfile.forNote(note.noteType, note.layer), SensitiveRules.ambient());
     }
 
     /**
@@ -351,6 +426,51 @@ public final class WebContext implements AutoCloseable {
             throw new WebException(400, "块状态只认 draft/verified/deprecated/archived，收到 " + status);
         }
         return patchBlockIdLine(blockId, body -> BlockStatus.apply(body, blockId, wanted));
+    }
+
+    /**
+     * 一次改一组块治理属性：type / scope / by / src 都写在同一条 ID 行上。
+     *
+     * 请求里传 null 表示不动这一项，传空串/空列表表示摘掉。by 与 src 只收块 ID：
+     * 「会话结论」这类叙述性来源写进 src= 只会在体检里变成一条假的悬空引用，它该留在正文里。
+     */
+    public BlockDetail setBlockAttributes(String blockId, BlockAttrsRequest req) {
+        String id = BlockSensitivity.knowledgeId(normalizeBlockId(blockId));
+        String type = req.type == null ? null : req.type.strip();
+        if (type != null && !type.isEmpty() && !NOTE_TYPES.contains(type)) {
+            throw new WebException(400, "块类型只认 " + String.join("/", NOTE_TYPES) + "，留空表示继承笔记；收到 "
+                    + req.type);
+        }
+        String superseded = req.supersededBy == null ? null : blockRef(req.supersededBy, "取代者");
+        List<String> sources = req.sources == null ? null : new ArrayList<>();
+        if (req.sources != null) {
+            for (String raw : req.sources) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                String ref = blockRef(raw, "来源");
+                if (ref != null && !sources.contains(ref)) {
+                    sources.add(ref);
+                }
+            }
+        }
+        return patchBlockIdLine(id, body -> BlockAttributes.apply(body, id,
+                type == null ? BlockAttributes.typeOf(body, id) : type,
+                req.scope == null ? BlockAttributes.scopeOf(body, id) : req.scope.strip(),
+                superseded == null ? BlockAttributes.supersededByOf(body, id) : superseded,
+                sources == null ? BlockAttributes.sourcesOf(body, id) : sources));
+    }
+
+    /** 把属性框里的引用归成知识块 ID；认不出就 400，空串返回 null（表示摘掉）。 */
+    private static String blockRef(String raw, String what) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String ref = BlockSensitivity.knowledgeId(BlockIdCodec.normalizeRef(raw));
+        if (!BlockIdCodec.isValidId(ref)) {
+            throw new WebException(400, what + "只能填块 ID（ku_xxxxxxxx），收到 " + raw);
+        }
+        return ref;
     }
 
     /**
@@ -385,6 +505,57 @@ public final class WebContext implements AutoCloseable {
         }
     }
 
+    /**
+     * 一个块的历史正文版本，新版本在前。上限取 {@code kb.block.history.max}：设 0 时
+     * 保存路径不再留历史，这里也如实返回空列表，而不是把残留的旧行翻出来。
+     */
+    public List<BlockHistoryEntry> blockHistory(String blockId) {
+        String id = BlockSensitivity.knowledgeId(normalizeBlockId(blockId));
+        int limit = AppConfig.getInstance().getInt(ConfigKeys.KB_BLOCK_HISTORY_MAX);
+        if (limit <= 0) {
+            return List.of();
+        }
+        List<BlockHistoryEntry> out = new ArrayList<>();
+        for (BlockCatalog.HistoryRow r : service.blockRepository().history(id, limit)) {
+            out.add(new BlockHistoryEntry(r.id(), r.blockId(), r.noteKey(), r.savedAt(), r.noteVersion(),
+                    r.title(), r.body(), r.type(), r.status(), r.scope(), r.supersededBy(),
+                    r.sources(), r.sensitivity()));
+        }
+        return out;
+    }
+
+    /**
+     * 把块回滚到某一版历史正文。只恢复标题与正文，ID 行与当前治理状态不受影响；
+     * 回滚本身再留一份当前内容的历史，所以回滚错了还能再回滚回去。
+     */
+    public BlockRollbackOutcome rollbackBlock(String blockId, long historyId) {
+        synchronized (writeLock) {
+            String id = BlockSensitivity.knowledgeId(normalizeBlockId(blockId));
+            NoteService.RollbackOutcome outcome;
+            try {
+                outcome = service.rollbackBlock(id, historyId);
+            } catch (IllegalArgumentException e) {
+                throw new WebException(404, e.getMessage());
+            } catch (IllegalStateException e) {
+                throw new WebException(409, e.getMessage());
+            }
+            if (outcome.changed()) {
+                NoteDto note = service.loadByKey(outcome.noteKey());
+                if (note != null) {
+                    indexer.indexNote(note);
+                }
+                events.publish("notes", Map.of("reason", "saved", "key", outcome.noteKey(),
+                        "version", outcome.version()));
+                logger.info("[块历史] 回滚 {} → {} v{}", id, outcome.noteKey(), outcome.version());
+            }
+            return new BlockRollbackOutcome(outcome.changed(), outcome.noteKey(), outcome.blockId(),
+                    outcome.version(), outcome.title(),
+                    outcome.changed()
+                            ? "已把 " + id + " 恢复为历史正文（" + outcome.noteKey() + " v" + outcome.version() + "）"
+                            : "历史正文与当前内容一致，没有改动");
+        }
+    }
+
     // ==================== 目录与分类 ====================
 
     public KbDirectory.Snapshot tree() {
@@ -407,9 +578,49 @@ public final class WebContext implements AutoCloseable {
             domains.add(new TaxonomyDomain(d.name(), topics));
         }
         return new TaxonomyResponse(t.version(), domains,
-                List.of("知识", "速查", "约定", "日志", "随笔"),
+                NOTE_TYPES,
                 List.of(NoteDto.LAYER_CURATED, NoteDto.LAYER_RAW),
                 List.of(NoteDto.VISIBILITY_HUMAN, NoteDto.VISIBILITY_AI, NoteDto.VISIBILITY_PRIVATE));
+    }
+
+    // ==================== 知识库体检 ====================
+
+    /** 上次体检结果；还没跑过就现生成一份。 */
+    public HealthReport kbHealth() {
+        HealthReport cached = cachedHealth;
+        return cached != null ? cached : generateKbHealth();
+    }
+
+    /**
+     * 重新体检并落盘。近重复是两两比对，几千块要几秒，接口在请求线程里同步跑；
+     * 桌面端点「体检」时本就预期等一下，不值得为它再开线程池。
+     */
+    public HealthReport generateKbHealth() {
+        synchronized (healthLock) {
+            long now = System.currentTimeMillis();
+            int days = AppConfig.getInstance().getInt(ConfigKeys.KB_HEALTH_POPULAR_DAYS);
+            List<NoteDto> notes = repository.findAllMetadata();
+            List<BlockCatalog.BlockRow> rows = service.blockRepository().allCatalogRows();
+            List<BlockVector> vectors = indexer.allVectors();
+            Map<String, Integer> picks = searchLog.pickCountsSince(now - days * DAY_MS);
+            KbHealthReport.Report report = KbHealthReport.generate(
+                    storage.getNotesDir(), notes, rows, vectors, picks, now);
+
+            List<HealthSection> sections = new ArrayList<>();
+            for (KbHealthReport.Section s : report.sections()) {
+                List<HealthFinding> findings = new ArrayList<>();
+                for (KbHealthReport.Finding f : s.findings()) {
+                    findings.add(new HealthFinding(f.blockId(), f.noteKey(), f.title(), f.startLine(),
+                            f.otherBlockId(), f.otherNoteKey(), f.otherTitle(), f.detail()));
+                }
+                sections.add(new HealthSection(s.key(), s.title(), s.summary(), findings));
+            }
+            HealthReport dto = new HealthReport(report.generatedAt(),
+                    report.file() == null ? "" : report.file().toString(),
+                    report.markdown(), report.notes(), report.blocks(), sections);
+            cachedHealth = dto;
+            return dto;
+        }
     }
 
     public GuessResult guess(String key) {
@@ -450,17 +661,77 @@ public final class WebContext implements AutoCloseable {
             List<String> channels = new ArrayList<>();
             r.channels.forEach(c -> channels.add(c.name()));
             hits.add(new SearchHit(r.docId, r.noteKey, r.noteDesc, r.blockId, r.h1Title, r.sectionTitle,
-                    r.path, r.startLine, r.content, r.status, r.updatedAt, channels, r.score));
+                    r.path, r.startLine, r.content, r.status, r.supersededBy, r.scope, r.sources,
+                    r.updatedAt, channels, r.score, MountedSources.LOCAL));
+        }
+        if (profile == SearchProfile.AI) {
+            hits = withMountedSources(query.strip(), params, profile, hits);
         }
         Map<String, Double> weights = new LinkedHashMap<>();
         com.gt.kb.search.HybridSearcher.weights().forEach((k, v) -> weights.put(k.name(), v));
+        boolean available = indexer.available()
+                || hits.stream().anyMatch(h -> !MountedSources.LOCAL.equals(h.source()));
         String message = indexer.available() ? "" : String.valueOf(indexer.status().get("message"));
         long took = System.currentTimeMillis() - t0;
-        logSearch(query.strip(), profile, params, hits, took, indexer.available(), actor);
+        logSearch(query.strip(), profile, params, hits, took, available, actor);
         return new SearchResponse(query.strip(), profile.name().toLowerCase(Locale.ROOT), hits, hits.size(),
-                took, indexer.available(), message, weights,
+                took, available, message, weights,
                 profile.topK(), profile.candidates(),
                 profile.perNoteQuota() == Integer.MAX_VALUE ? 0 : profile.perNoteQuota(), profile.fullBody());
+    }
+
+    /**
+     * AI 档位才合并挂载的只读知识源（{@code kb.sources}）。
+     *
+     * 外部命中固定排在本地命中之后：两边是不同语料，BM25/RRF 分数不可比，硬混排会给出
+     * 解释不了的顺序。每个源最多补 {@code kb.source.per.source.topk} 条，外部合计最多占
+     * topK 的一半，本地结果始终占多数。与本地重合的块 ID 直接跳过——同一个库导出再挂回来时
+     * 不该出现两遍。人档位不合并：外部块点不开、也不能反馈，混进人看的列表只会添乱。
+     */
+    private List<SearchHit> withMountedSources(String query, Map<String, String> params,
+                                               SearchProfile profile, List<SearchHit> local) {
+        int perSource = AppConfig.getInstance().getInt(ConfigKeys.KB_SOURCE_PER_SOURCE_TOPK);
+        if (perSource <= 0) {
+            return local;
+        }
+        int mountCap = Math.min(perSource * mountedSources.aliases().size(), profile.topK() / 2);
+        List<MountedSources.Labeled> labeled = mountedSources.search(query, params, perSource, mountCap);
+        return mergeMounted(local, labeled, profile.topK());
+    }
+
+    /** 本地在前、外部在后；与本地重合的块 ID 跳过；外部整体不超过 topK 的一半。 */
+    static List<SearchHit> mergeMounted(List<SearchHit> local, List<MountedSources.Labeled> labeled,
+                                        int topK) {
+        if (labeled.isEmpty()) {
+            return local;
+        }
+        Set<String> localIds = new HashSet<>();
+        for (SearchHit h : local) {
+            if (h.blockId() != null && !h.blockId().isBlank()) {
+                localIds.add(h.blockId());
+            }
+        }
+        List<MountedSources.Labeled> uniq = new ArrayList<>();
+        for (MountedSources.Labeled l : labeled) {
+            if (!localIds.contains(l.hit().blockId())) {
+                uniq.add(l);
+            }
+        }
+        // 外部源合计最多占一半，即使调用方给多了也不许挤掉全部本地结果
+        int mountLimit = Math.max(0, topK / 2);
+        if (uniq.size() > mountLimit) {
+            uniq = uniq.subList(0, mountLimit);
+        }
+        int localCap = Math.max(0, topK - uniq.size());
+        List<SearchHit> out = new ArrayList<>(Math.min(local.size(), localCap) + uniq.size());
+        out.addAll(local.subList(0, Math.min(localCap, local.size())));
+        for (MountedSources.Labeled l : uniq) {
+            com.gt.kb.source.SnapshotSource.Hit h = l.hit();
+            out.add(new SearchHit(l.alias() + ":" + h.blockId(), h.noteKey(), h.noteDesc(), h.blockId(),
+                    null, h.title(), h.breadcrumb(), h.startLine(), h.body(), h.status(), null, null,
+                    List.of(), 0L, List.of(), h.score(), l.alias()));
+        }
+        return out;
     }
 
     /**
@@ -487,6 +758,28 @@ public final class WebContext implements AutoCloseable {
         }
         searchLog.write(query, profile.name().toLowerCase(Locale.ROOT), hits.size(), tookMs,
                 available, String.join(" ", wanted), top.toString(), actor);
+    }
+
+    /**
+     * 记一次检索结果点开。
+     *
+     * 只做统计，不校验可见性：能点开说明人已经拿到了这条结果。块 ID 统一归成 ku_ 形态，
+     * 非法值按空处理（note 级命中本来就没有块 ID），免得脏数据把健康报告的聚合搅乱。
+     */
+    public OkResponse recordPick(PickRequest req) {
+        if (req == null) {
+            throw new WebException(400, "缺少请求体");
+        }
+        String blockId = req.blockId == null ? "" : req.blockId.strip();
+        if (!blockId.isEmpty()) {
+            try {
+                blockId = com.gt.kb.id.BlockIdCodec.normalize(blockId);
+            } catch (IllegalArgumentException e) {
+                blockId = "";
+            }
+        }
+        searchLog.writePick(blockId, req.noteKey, req.query, req.tier, SearchLog.ACTOR_HUMAN);
+        return new OkResponse(true, "已记录");
     }
 
     /** 与桌面首行联想同口径：先 key 前缀，无结果再按描述包含。 */
@@ -559,19 +852,39 @@ public final class WebContext implements AutoCloseable {
      * 所以检索搜不到的块，猜 ID 直接取也拿不到。
      */
     public AiBlock aiBlock(String blockId) {
-        KnowledgeBlock block = service.blockRepository().getBlock(blockId)
-                .orElseThrow(() -> new WebException(404, "知识块不存在: " + blockId));
+        KnowledgeBlock block = service.blockRepository().getBlock(blockId).orElse(null);
+        if (block == null) {
+            // 本地没有：可能是 kb.sources 挂载源里的块，cite 要能按 ID 取回
+            return mountedBlock(blockId);
+        }
         NoteDto note = aiNote(block.noteKey());
         String body = note.bodyMd == null ? "" : note.bodyMd;
         if (!IndexBlocks.visibleToAi(block, body)) {
             throw new WebException(404, "知识块不存在: " + blockId);
         }
-        return new AiBlock(block.id(), note.key, IndexBlocks.descOf(note), block.title(), block.path(),
-                block.body(), block.meta().status(), BlockAuthor.of(body, block.id()),
+        return new AiBlock(block.id(), note.key, IndexBlocks.descOf(note),
+                SensitiveMask.forAi(block.title()), block.path().stream().map(SensitiveMask::forAi).toList(),
+                SensitiveMask.forAi(block.body()), block.meta().status(), BlockAuthor.of(body, block.id()),
                 block.startLine(), block.endLine(),
                 NoteDto.orDefault(note.domain, NoteDto.DEFAULT_DOMAIN),
                 NoteDto.orDefault(note.topic, NoteDto.DEFAULT_TOPIC), note.updatedAt,
-                canWrite(note, block.id(), BlockAuthor.of(body, block.id())));
+                canWrite(note, block.id(), BlockAuthor.of(body, block.id())), MountedSources.LOCAL);
+    }
+
+    /**
+     * 挂载源里的块：正文、标题都是导出时那一份（已按 AI 可见口径剔除与打码），
+     * 没有作者与更新时间，也永远不可写——外部项目的数据只能由那边的人去改。
+     */
+    private AiBlock mountedBlock(String blockId) {
+        MountedSources.Labeled found = mountedSources.find(blockId);
+        if (found == null) {
+            throw new WebException(404, "知识块不存在: " + blockId);
+        }
+        com.gt.kb.source.SnapshotSource.Hit h = found.hit();
+        List<String> path = h.breadcrumb() == null || h.breadcrumb().isBlank()
+                ? List.of() : List.of(h.breadcrumb().split(" > "));
+        return new AiBlock(h.blockId(), h.noteKey(), h.noteDesc(), h.title(), path, h.body(), h.status(), "",
+                h.startLine(), h.endLine(), h.domain(), h.topic(), 0L, false, found.alias());
     }
 
     /** 一篇笔记里 AI 可见的块清单，不含正文。 */
@@ -582,7 +895,8 @@ public final class WebContext implements AutoCloseable {
         for (KnowledgeBlock b : service.blockRepository().listBlocks(noteKey)) {
             if (IndexBlocks.visibleToAi(b, body)) {
                 String author = BlockAuthor.of(body, b.id());
-                out.add(new AiBlockRef(b.id(), b.title(), b.path(), b.meta().status(), author,
+                out.add(new AiBlockRef(b.id(), SensitiveMask.forAi(b.title()),
+                        b.path().stream().map(SensitiveMask::forAi).toList(), b.meta().status(), author,
                         b.startLine(), b.endLine(), canWrite(note, b.id(), author)));
             }
         }
@@ -652,6 +966,10 @@ public final class WebContext implements AutoCloseable {
     public void aiFeedback(String actor, String blockId, String verdict, String comment) {
         requireWriteEnabled();
         AiBlock block = aiBlock(blockId);
+        // 挂载源是别人的只读快照，反馈没有落地的地方，直接拒绝而不是静默丢弃
+        if (!MountedSources.LOCAL.equals(block.source())) {
+            throw new WebException(403, "挂载的只读知识源不收集反馈: " + block.source());
+        }
         searchLog.writeFeedback(block.blockId(), block.noteKey(), verdict, comment, actor);
         events.publish("ai", Map.of("reason", "feedback", "blockId", block.blockId()));
     }
@@ -726,6 +1044,9 @@ public final class WebContext implements AutoCloseable {
                 throw new WebException(400, "索引子块不能直接改写，请用所属知识块 ID: " + id);
             }
             AiBlock visible = aiBlock(id);
+            if (!MountedSources.LOCAL.equals(visible.source())) {
+                throw new WebException(403, "挂载的只读知识源不能改写: " + visible.source());
+            }
             NoteDto note = aiNote(visible.noteKey());
             requireAiWrite(note, visible.blockId(), visible.author());
             String text = note.bodyMd == null ? "" : note.bodyMd;
@@ -739,7 +1060,11 @@ public final class WebContext implements AutoCloseable {
             requireWriteSize(newBody);
             KnowledgeBlock block = service.blockRepository().getBlock(visible.blockId())
                     .orElseThrow(() -> new WebException(404, "知识块不存在: " + visible.blockId()));
-            note.bodyMd = replaceBlockText(text, block, title, newBody);
+            try {
+                note.bodyMd = BlockSpanEditor.replace(text, block, title, newBody);
+            } catch (IllegalStateException e) {
+                throw new WebException(409, e.getMessage());
+            }
             note.updatedAt = System.currentTimeMillis();
             service.save(note);
             indexer.indexNote(note);
@@ -823,54 +1148,6 @@ public final class WebContext implements AutoCloseable {
             throw new WebException(400, "正文过长（上限 " + max + " 字），请拆成几块");
         }
     }
-
-    /**
-     * 换掉一个块的正文，保留标题行与 ID 行。
-     *
-     * 行号口径与 {@link KnowledgeBlock} 一致（正文内 1 基，含标题行）。跨度里必须恰好一条 ID 行：
-     * 短块会被并进前一块（{@code DefaultChunker.mergeShort}），那时一个跨度里躺着好几块的身份，
-     * 整段替换等于把别的块 ID 一起抹掉，所以这种块拒绝直接改写。
-     */
-    private static String replaceBlockText(String text, KnowledgeBlock block, String title, String body) {
-        String[] lines = text.split("\r\n|\r|\n", -1);
-        int from = block.startLine() - 1;
-        int to = block.endLine() - 1;
-        if (from < 0 || to >= lines.length || to < from) {
-            throw new WebException(409, "块行号与当前正文对不上，请重新取块后再改");
-        }
-        int idAt = -1;
-        int idCount = 0;
-        for (int i = from; i <= to; i++) {
-            if (BlockIdCodec.parse(lines[i]).isPresent()) {
-                idCount++;
-                idAt = i;
-            }
-        }
-        if (idCount != 1) {
-            throw new WebException(409, "这一块由多个短块合并而成（跨度里有 " + idCount
-                    + " 条 ID 行），直接改写会动到别的块身份：请先在桌面端把它拆开");
-        }
-        List<String> out = new ArrayList<>(Arrays.asList(lines).subList(0, from));
-        List<String> head = new ArrayList<>(Arrays.asList(lines).subList(from, idAt));
-        if (title != null && !title.isBlank()) {
-            String clean = title.replaceAll("^#+\\s*", "").replaceAll("\\s+", " ").strip();
-            for (int i = head.size() - 1; i >= 0; i--) {
-                java.util.regex.Matcher m = HEADING.matcher(head.get(i));
-                if (m.matches()) {
-                    head.set(i, m.group(1) + " " + clean);
-                    break;
-                }
-            }
-        }
-        out.addAll(head);
-        out.add(lines[idAt]);
-        out.add("");
-        out.addAll(Arrays.asList(body.split("\r\n|\r|\n", -1)));
-        out.addAll(Arrays.asList(lines).subList(to + 1, lines.length));
-        return String.join("\n", out);
-    }
-
-    private static final java.util.regex.Pattern HEADING = java.util.regex.Pattern.compile("^(#{1,6})\\s+.*$");
 
     /**
      * AI 写入权限的全貌，agent 与面板共用：不必靠试错摸边界。
@@ -1030,14 +1307,15 @@ public final class WebContext implements AutoCloseable {
                 target.updatedAt = System.currentTimeMillis();
                 service.save(target);
                 indexer.indexNote(target);
+                String reported = containingBlock(target.key, blockId);
                 events.publish("notes", Map.of("reason", "saved", "key", target.key, "version", target.version));
                 events.publish("ai", Map.of("reason", "accepted", "id", id, "key", target.key));
-                String message = "已采纳到 " + target.key + (blockId == null ? "（未补块 ID）" : "，块 " + blockId);
+                String message = "已采纳到 " + target.key + (reported == null ? "（未补块 ID）" : "，块 " + reported);
                 if (!NoteDto.VISIBILITY_AI.equals(target.effectiveVisibility())) {
                     message += "；这篇是 " + target.effectiveVisibility() + " 可见，AI 检索不到它";
                 }
-                logger.info("[AI] 采纳提议 {} → {} {}", id, target.key, blockId);
-                return new AcceptOutcome(target.key, blockId, target.version, message);
+                logger.info("[AI] 采纳提议 {} → {} {}", id, target.key, reported);
+                return new AcceptOutcome(target.key, reported, target.version, message);
             } catch (RuntimeException e) {
                 inbox.restore(p);
                 throw e;
@@ -1074,22 +1352,59 @@ public final class WebContext implements AutoCloseable {
     }
 
     /**
+     * 采纳后对外报的块 ID。整篇单文档的日志里新写的 ID 行不再自成一块，
+     * 直接报它等于给出一个取不到的 ID；追加总在文末，承载它的就是最后一块。
+     */
+    private String containingBlock(String noteKey, String blockId) {
+        if (blockId == null || service.blockRepository().getBlock(blockId).isPresent()) {
+            return blockId;
+        }
+        List<KnowledgeBlock> blocks = service.blockRepository().listBlocks(noteKey);
+        return blocks.isEmpty() ? null : blocks.get(blocks.size() - 1).id();
+    }
+
+    /**
      * 把提议追加成一个新块：标题用这篇笔记的主切分级，标题下紧跟写好的 ID 行。
      *
-     * ID 行自己就是切分边界，新块因此一定自成一块——按日期切的笔记里标题级别不管用，
-     * 光靠标题会被并进上一条。{@code author=ai} 也与新块在同一次保存里落盘：
+     * ID 行自己就是切分边界，新块因此一定自成一块，光靠标题可能被并进上一条。
+     * {@code author=ai}、{@code scope=} 与能归成块 ID 的 {@code src=} 都与新块在同一次保存里落盘：
      * 先 save 再改 ID 行会多出一个版本号，另一端同步时看着像有人连改两次。
+     * 来源里的自由文本（如「会话结论」）不进 src=——那会在体检里变成假的悬空引用，它留在正文脚注里。
      */
     private String appendSection(NoteDto target, AiInbox.Proposal p, String blockId) {
         String title = p.title().replaceAll("^#+\\s*", "").replaceAll("\\s+", " ").strip();
         int level = Math.max(1, new DefaultChunker().primaryLevel(target.bodyMd,
-                ChunkProfile.forNote(target.noteType, target.layer)));
+                ChunkProfile.forNote(target.noteType, target.layer).maxHeadingLevel()));
         String idLine = blockId == null ? ""
-                : BlockIdCodec.format(new BlockIdCodec.IdLine(blockId,
-                        Map.of(BlockIdCodec.ATTR_AUTHOR, BlockIdCodec.AUTHOR_AI))) + "\n";
+                : BlockIdCodec.format(new BlockIdCodec.IdLine(blockId, proposalAttrs(p))) + "\n";
         String trimmed = target.bodyMd == null ? "" : target.bodyMd.stripTrailing();
         return (trimmed.isEmpty() ? "" : trimmed + "\n\n")
                 + "#".repeat(level) + " " + title + "\n" + idLine + "\n" + blockTextOf(p) + "\n";
+    }
+
+    private static Map<String, String> proposalAttrs(AiInbox.Proposal p) {
+        Map<String, String> attrs = new LinkedHashMap<>();
+        attrs.put(BlockIdCodec.ATTR_AUTHOR, BlockIdCodec.AUTHOR_AI);
+        String scope = p.scope() == null ? "" : p.scope().strip();
+        if (!scope.isEmpty()) {
+            attrs.put(BlockIdCodec.ATTR_SCOPE, scope);
+        }
+        List<String> refs = new ArrayList<>();
+        if (p.sources() != null) {
+            for (String raw : p.sources()) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                String ref = BlockSensitivity.knowledgeId(BlockIdCodec.normalizeRef(raw));
+                if (BlockIdCodec.isValidId(ref) && !refs.contains(ref)) {
+                    refs.add(ref);
+                }
+            }
+        }
+        if (!refs.isEmpty()) {
+            attrs.put(BlockIdCodec.ATTR_SOURCES, String.join(",", refs));
+        }
+        return attrs;
     }
 
     /** 新块 ID：避开本篇已有的和别的笔记占用的，落盘时补 ID 的那一遍才不会把它换掉。 */
@@ -1182,8 +1497,10 @@ public final class WebContext implements AutoCloseable {
             categories.add(c.label);
         }
         for (ConfigKeys k : ConfigKeys.values()) {
+            boolean secret = SECRET_KEYS.contains(k);
             items.add(new ConfigItem(k.key, k.label, k.category.name(), k.category.label,
-                    currentValue(cfg, k), String.valueOf(k.def), typeOf(k), k.min, k.max, k.needsReindex));
+                    secret ? maskOf(cfg.getString(k)) : currentValue(cfg, k),
+                    String.valueOf(k.def), typeOf(k), k.min, k.max, k.needsReindex, secret));
         }
         Map<String, Object> web = new LinkedHashMap<>();
         web.put("enabled", cfg.getBoolean(ConfigKeys.WEB_ENABLED));
@@ -1193,9 +1510,57 @@ public final class WebContext implements AutoCloseable {
         web.put("syncEnabled", cfg.getBoolean(ConfigKeys.WEB_SYNC_ENABLED));
         web.put("sessions", auth.activeSessions());
         web.put("subscribers", events.subscriberCount());
-        return new ConfigResponse(items, categories, cfg.isMasterPasswordSet(),
-                cfg.getString(AppConfig.MASTER_PASSWORD_SALT, ""),
-                cfg.getString(AppConfig.MASTER_PASSWORD_VERIFIER, ""), web, indexer.status());
+        return new ConfigResponse(items, categories, cfg.isMasterPasswordSet(), web, indexer.status());
+    }
+
+    /**
+     * 主密码盐值。单独一条接口，而不是塞进 /api/config：
+     * 设置页每次加载都要拉全量配置，把主密码材料混在里面等于随手多发一份，
+     * 而只有真的要校验主密码的那一步才需要它。
+     */
+    public Map<String, Object> masterParams() {
+        AppConfig cfg = AppConfig.getInstance();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("set", cfg.isMasterPasswordSet());
+        out.put("salt", cfg.isMasterPasswordSet() ? cfg.getString(AppConfig.MASTER_PASSWORD_SALT, "") : "");
+        return out;
+    }
+
+    /**
+     * 校验浏览器派生出的主密码校验值。
+     *
+     * 主密码本身仍然只在浏览器里做 PBKDF2，服务端只见到结果，
+     * 这条接口把一个 boolean 换成了「服务端才有的判据」，代价是一次往返。
+     */
+    public Map<String, Object> masterVerify(String presentedVerifier) {
+        if (presentedVerifier == null || presentedVerifier.isBlank()) {
+            throw new WebException(400, "缺少校验值");
+        }
+        AppConfig cfg = AppConfig.getInstance();
+        String stored = cfg.getString(AppConfig.MASTER_PASSWORD_VERIFIER, "");
+        boolean ok = !stored.isBlank() && MessageDigest.isEqual(
+                stored.strip().getBytes(StandardCharsets.UTF_8),
+                presentedVerifier.strip().getBytes(StandardCharsets.UTF_8));
+        if (!ok) {
+            logger.warn("[Web] 主密码校验失败");
+        }
+        return Map.of("ok", ok);
+    }
+
+    /**
+     * 取回一个被遮蔽的机密配置项真值。
+     *
+     * 只有登录会话走得到（agent 令牌不在 WebMain 的白名单里），每次取回留一条日志：
+     * 令牌被谁看过，事后至少查得出来。
+     */
+    public Map<String, Object> revealSecret(String key) {
+        ConfigKeys k = ConfigKeys.byKey(key);
+        if (k == null || !SECRET_KEYS.contains(k)) {
+            throw new WebException(400, "不是可取回的机密配置项: " + key);
+        }
+        logger.info("[Web] 已取回机密配置项 {}", k.key);
+        String value = AppConfig.getInstance().getString(k);
+        return Map.of("key", k.key, "value", value == null ? "" : value);
     }
 
     public List<String> updateConfig(ConfigRequest req) {
@@ -1208,6 +1573,10 @@ public final class WebContext implements AutoCloseable {
                     String value = e.getValue() == null ? "" : e.getValue().strip();
                     ConfigKeys k = ConfigKeys.byKey(key);
                     if (k != null) {
+                        if (SECRET_KEYS.contains(k) && SECRET_MASK.equals(value)) {
+                            // 设置页把掩码原样提交回来了，不能当成新值写进配置
+                            continue;
+                        }
                         if (k.isBoolean()) {
                             if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
                                 throw new WebException(400, k.label + " 只能是 true/false");
@@ -1503,7 +1872,7 @@ public final class WebContext implements AutoCloseable {
         return new SearchFilter(
                 setParam(params.get("domain")), setParam(params.get("topic")), setParam(params.get("type")),
                 base.statuses(), requested.isEmpty() ? allowed : requested, setParam(params.get("layer")),
-                base.excludeStatuses(), base.excludeLayers());
+                base.excludeStatuses(), base.excludeLayers(), base.excludeSensitivities());
     }
 
     private static Set<String> setParam(String value) {
@@ -1511,6 +1880,13 @@ public final class WebContext implements AutoCloseable {
             return Set.of();
         }
         return new LinkedHashSet<>(Arrays.asList(value.split(",")));
+    }
+
+    /** 机密项在 /api/config 里的替身；长度固定，避免从掩码反推真值长度。 */
+    private static final String SECRET_MASK = "••••••••";
+
+    private static String maskOf(String value) {
+        return value == null || value.isEmpty() ? "" : SECRET_MASK;
     }
 
     private static String currentValue(AppConfig cfg, ConfigKeys k) {

@@ -49,6 +49,8 @@ public final class McpTools {
         out.add(tool("kb_search",
                 "检索 FastPig 知识库（精确/关键词/语义三路融合，只返回明确开放给 AI 的块）。"
                         + "遇到本机运维环境、内部约定、踩过的坑这类外部资料答不准的问题时先查这里。"
+                        + "hits[].source 标出来源：local=本机知识库，其余是另外挂载的只读知识源（别的项目的快照），"
+                        + "引用外部块时同样附 cite，并说明来自哪个 source。"
                         + "中文查不到时换英文关键词再试一次。引用结论时附上返回的 cite（形如 ku:7f3ka2mb）。",
                 props(prop("query", "string", "查询串，中英文均可"),
                         prop("topK", "integer", "最多返回几条，缺省用服务端 AI 档位配置"),
@@ -59,6 +61,7 @@ public final class McpTools {
                 List.of("query")));
         out.add(tool("kb_get_block",
                 "按块 ID 取完整正文与元数据。ID 用 kb_search 返回的 blockId 或 cite，两种写法都认。"
+                        + "挂载的只读知识源里的块也能按 ID 取回，source 会标出别名，这类块永远不可写。"
                         + "不可见的块一律返回「不存在」。",
                 props(prop("id", "string", "块 ID，ku_7f3ka2mb 或 ku:7f3ka2mb")),
                 List.of("id")));
@@ -162,6 +165,8 @@ public final class McpTools {
             m.put("blockId", h.blockId());
             m.put("cite", citeOf(h.blockId()));
             m.put("docId", h.docId());
+            // local=本机知识库，其余是挂载的只读知识源别名（kb.sources）
+            m.put("source", h.source());
             m.put("noteKey", h.noteKey());
             m.put("noteDesc", h.noteDesc());
             m.put("title", h.sectionTitle() == null || h.sectionTitle().isBlank() ? h.h1Title() : h.sectionTitle());
@@ -188,6 +193,7 @@ public final class McpTools {
         out.put("cite", citeOf(b.blockId()));
         out.put("noteKey", b.noteKey());
         out.put("noteDesc", b.noteDesc());
+        out.put("source", b.source());
         out.put("title", b.title());
         out.put("path", b.path());
         out.put("status", b.status());

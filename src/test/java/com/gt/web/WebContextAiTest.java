@@ -3,6 +3,7 @@ package com.gt.web;
 import com.gt.AppConfig;
 import com.gt.NoteDto;
 import com.gt.config.ConfigKeys;
+import com.gt.kb.govern.SensitiveScanner;
 import com.gt.kb.id.BlockAuthor;
 import com.gt.kb.id.BlockIdCodec;
 import com.gt.kb.model.BlockSummary;
@@ -41,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class WebContextAiTest {
 
-    private static final String BODY = "# 部署\n\n先装包，再核对依赖与端口。\n\n# 账号\n\n口令是 hunter7。\n";
+    private static final String BODY = "# 部署\n\n先装包，再核对依赖与端口。\n\n# 账号\n\n值班账号 hunter7。\n";
     private static final String ACTOR = "ai:cursor";
 
     @TempDir
@@ -51,6 +52,8 @@ class WebContextAiTest {
     private WebContext ctx;
     private String writeSnapshot;
     private String autoAssignSnapshot;
+    private String scanOnSaveSnapshot;
+    private String headingMaxSnapshot;
 
     @BeforeEach
     void setUp() {
@@ -58,8 +61,12 @@ class WebContextAiTest {
         ctx = new WebContext(tempDir, events);
         writeSnapshot = AppConfig.getInstance().getString(ConfigKeys.MCP_WRITE_ENABLED.key);
         autoAssignSnapshot = AppConfig.getInstance().getString(ConfigKeys.KB_ID_AUTO_ASSIGN.key);
+        scanOnSaveSnapshot = AppConfig.getInstance().getString(ConfigKeys.KB_SENSITIVE_SCAN_ON_SAVE.key);
+        headingMaxSnapshot = AppConfig.getInstance().getString(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL.key);
         AppConfig.getInstance().set(ConfigKeys.MCP_WRITE_ENABLED, null);
         AppConfig.getInstance().set(ConfigKeys.KB_ID_AUTO_ASSIGN, null);
+        AppConfig.getInstance().set(ConfigKeys.KB_SENSITIVE_SCAN_ON_SAVE, null);
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, null);
 
         note("mysql", "ai", "数据库", "MySQL", "知识", BODY);
         note("human", "human", "数据库", "MySQL", "知识", BODY);
@@ -71,6 +78,8 @@ class WebContextAiTest {
     void tearDown() {
         AppConfig.getInstance().set(ConfigKeys.MCP_WRITE_ENABLED, writeSnapshot);
         AppConfig.getInstance().set(ConfigKeys.KB_ID_AUTO_ASSIGN, autoAssignSnapshot);
+        AppConfig.getInstance().set(ConfigKeys.KB_SENSITIVE_SCAN_ON_SAVE, scanOnSaveSnapshot);
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, headingMaxSnapshot);
         ctx.close();
         events.close();
     }
@@ -189,6 +198,91 @@ class WebContextAiTest {
                 "没有沉淀的主题也要列出来，计数 0: " + topics.topics());
     }
 
+    // ==================== 分级敏感度 ====================
+
+    @Test
+    @DisplayName("high 块 AI 取不到、清单里不露，人这一侧照常取得到")
+    void highBlockIsNotFoundButHumanStillSeesIt() {
+        String id = blockId("mysql", "账号");
+        String clean = blockId("mysql", "部署");
+        ctx.setBlockSensitivityLevel(id, "high");
+
+        WebException e = assertThrows(WebException.class, () -> ctx.aiBlock(id));
+        assertEquals(404, e.status, e.getMessage());
+        assertEquals(List.of("部署"), ctx.aiBlocks("mysql").stream().map(AiBlockRef::title).toList());
+
+        // high 与 secret 的分界：人打开笔记还能看到这一段
+        assertEquals("high", ctx.block(id).sensitivity());
+        assertFalse(ctx.block(id).secret());
+        assertTrue(ctx.block(id).body().contains("hunter7"), ctx.block(id).body());
+        assertEquals(clean, ctx.aiBlock(clean).blockId());
+    }
+
+    @Test
+    @DisplayName("medium 不排除只打码：标题、面包屑、正文都抹掉主机位，人这一侧是原文")
+    void mediumIsMaskedOnEveryAiField() {
+        note("topo", "ai", "数据库", "MySQL", "知识", "# 主库 192.168.1.10\n\n监听 192.168.1.10:3306，从库另算。\n");
+        String id = blockId("topo", "主库 192.168.1.10");
+
+        AiBlock b = ctx.aiBlock(id);
+        assertEquals("主库 192.168.*.*", b.title());
+        assertTrue(b.body().contains("192.168.*.*"), b.body());
+        assertFalse(b.body().contains("192.168.1.10"), b.body());
+        assertTrue(b.path().stream().noneMatch(p -> p.contains("192.168.1.10")), b.path().toString());
+
+        AiBlockRef ref = ctx.aiBlocks("topo").get(0);
+        assertEquals("主库 192.168.*.*", ref.title());
+        assertTrue(ref.path().stream().noneMatch(p -> p.contains("192.168.1.10")), ref.path().toString());
+
+        assertEquals("主库 192.168.1.10", ctx.block(id).title(), "人这一侧不该被打码");
+        assertTrue(ctx.block(id).body().contains("192.168.1.10"), ctx.block(id).body());
+    }
+
+    @Test
+    @DisplayName("分级只认 none/medium/high，大小写归一；secret 更强，不被分级覆盖或摘掉")
+    void levelIsWhitelistedAndNeverWeakensSecret() {
+        String id = blockId("mysql", "账号");
+
+        WebException e = assertThrows(WebException.class, () -> ctx.setBlockSensitivityLevel(id, "secret"));
+        assertEquals(400, e.status, e.getMessage());
+        assertEquals("none", ctx.block(id).sensitivity());
+
+        assertEquals("high", ctx.setBlockSensitivityLevel(id, " HIGH ").sensitivity());
+        assertEquals("none", ctx.setBlockSensitivityLevel(id, "none").sensitivity());
+
+        ctx.setBlockSensitivity(id, true);
+        ctx.setBlockSensitivityLevel(id, "none");
+        assertTrue(ctx.block(id).secret(), "secret 被分级摘掉了");
+        assertTrue(ctx.getNote("mysql").bodyMd().contains("sensitivity=secret"), ctx.getNote("mysql").bodyMd());
+    }
+
+    @Test
+    @DisplayName("只读扫描报出命中与生效级别，一个字都不落盘；样例已打码")
+    void scanReportsWithoutWriting() {
+        AppConfig.getInstance().set(ConfigKeys.KB_SENSITIVE_SCAN_ON_SAVE, "false");
+        note("creds", "ai", "数据库", "MySQL", "知识", "# 账号\n\npassword=hunter7\n");
+        String before = ctx.getNote("creds").bodyMd();
+
+        List<SensitiveScanner.Finding> findings = ctx.scanSensitive("creds");
+
+        assertEquals(1, findings.size(), findings.toString());
+        SensitiveScanner.Finding f = findings.get(0);
+        assertEquals("high", f.scanned());
+        assertEquals("none", f.marked());
+        assertEquals("high", f.effective());
+        assertTrue(f.changed());
+        assertEquals("password=***", f.hits().get(0).sample(), "报告里不该抄进明文口令");
+        assertEquals(before, ctx.getNote("creds").bodyMd(), "扫描不该落盘");
+
+        // 人看过清单再决定写不写：写下去走的是同一条保存路径
+        ctx.setBlockSensitivityLevel(f.blockId(), "high");
+        assertTrue(ctx.getNote("creds").bodyMd().contains("sensitivity=high"), ctx.getNote("creds").bodyMd());
+        assertThrows(WebException.class, () -> ctx.aiBlock(f.blockId()));
+
+        WebException missing = assertThrows(WebException.class, () -> ctx.scanSensitive("no-such-note"));
+        assertEquals(404, missing.status, missing.getMessage());
+    }
+
     // ==================== 检索档位 ====================
 
     @Test
@@ -287,6 +381,8 @@ class WebContextAiTest {
     @Test
     @DisplayName("追加的块与笔记主切分级同级，原有块 ID 一个都不换")
     void acceptMatchesNoteHeadingLevelAndKeepsExistingIds() {
+        // 主切分级只从边界里算：把上限放到 2，这篇的 H1 只出现一次、H2 出现两次，主切分级就是 H2
+        AppConfig.getInstance().set(ConfigKeys.KB_CHUNK_HEADING_MAX_LEVEL, "2");
         note("guide", "ai", "数据库", "MySQL", "知识",
                 "# 手册\n\n## 安装\n\n装包并核对依赖。\n\n## 配置\n\n改端口与字符集。\n");
         List<String> before = ctx.blocks("guide").stream().map(BlockSummary::blockId).toList();
@@ -304,8 +400,8 @@ class WebContextAiTest {
     }
 
     @Test
-    @DisplayName("按日期切的日志笔记里，采纳的块靠 ID 行自成一块，不被并进上一条")
-    void acceptToDateFirstNoteStillGetsItsOwnBlock() {
+    @DisplayName("整篇单文档的日志笔记里，采纳的内容并进那一块，报的 ID 取得到")
+    void acceptToWholeDocLogNoteJoinsTheSingleBlock() {
         note("opslog", "ai", "数据库", "MySQL", NoteDto.TYPE_LOG,
                 "2026-11-01\n\n处理了连接数告警。\n\n2026-11-02\n\n重启了从库。\n");
         enableWrite();
@@ -314,10 +410,10 @@ class WebContextAiTest {
         AcceptOutcome out = ctx.acceptProposal(p.id(), null);
 
         assertNotNull(out.blockId(), out.message());
+        assertEquals(1, ctx.blocks("opslog").size(), "日志整篇只该有一个知识块");
         AiBlock b = ctx.aiBlock(out.blockId());
-        assertEquals("连接数上限", b.title());
         assertTrue(b.body().contains("结论正文"), b.body());
-        assertFalse(b.body().contains("重启了从库"), "新块不该把上一条日期内容吞进来: " + b.body());
+        assertTrue(b.body().contains("重启了从库"), "整篇单文档，原有内容仍在同一块里: " + b.body());
     }
 
     @Test
