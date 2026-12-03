@@ -17,14 +17,24 @@ import com.gt.vector.VectorSearchFactory;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.IOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchEvent;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -47,6 +57,16 @@ public final class WebIndexer implements AutoCloseable {
         return t;
     });
     private final AtomicBoolean rebuilding = new AtomicBoolean(false);
+    /** 自动对账只该起一份：启动、重连接上写锁都会走这里。 */
+    private final AtomicBoolean autoIndexing = new AtomicBoolean(false);
+
+    private volatile Path notesDir;
+    private volatile NoteFileStorage autoStorage;
+    private ScheduledExecutorService autoScheduler;
+    private Thread watchThread;
+    /** 目录事件按笔记目录去重，等写入落定再做一次差量索引。 */
+    private final Map<Path, Long> pendingFolders = new ConcurrentHashMap<>();
+    private static final long WATCH_DEBOUNCE_MS = 1500;
 
     private volatile LuceneVectorSearchService service;
     private volatile String state = "idle";
@@ -61,6 +81,7 @@ public final class WebIndexer implements AutoCloseable {
 
     /** 后台初始化：加载模型 → 打开索引 → 必要时全量重建。不阻塞 HTTP 启动。 */
     public void start(Path notesDir) {
+        this.notesDir = notesDir;
         worker.submit(() -> {
             try {
                 initialize(notesDir);
@@ -166,6 +187,7 @@ public final class WebIndexer implements AutoCloseable {
             publishStatus();
             announce();
         }
+        startAutoIndexing();
     }
 
     private static String readOnlyMessage() {
@@ -219,9 +241,11 @@ public final class WebIndexer implements AutoCloseable {
             message = service.isReadOnly() ? readOnlyMessage() : "索引就绪";
             publishStatus();
             announce();
+            startAutoIndexing();
             return true;
         }
         if (service.isAvailable()) {
+            startAutoIndexing();
             return true;
         }
         if (service.isLockContended()) {
@@ -232,6 +256,7 @@ public final class WebIndexer implements AutoCloseable {
                 message = service.isReadOnly() ? readOnlyMessage() : "索引就绪";
                 publishStatus();
                 announce();
+                startAutoIndexing();
                 return true;
             }
         }
@@ -332,16 +357,183 @@ public final class WebIndexer implements AutoCloseable {
         NoteDto snapshot = snapshotOf(note);
         worker.submit(() -> {
             try {
-                if (snapshot.encrypted || snapshot.deleted) {
-                    service.removeNoteIndex(snapshot.key);
-                } else {
-                    service.indexNote(snapshot, IndexBlocks.of(snapshot));
-                }
+                indexSnapshot(snapshot);
                 publishStatus();
             } catch (Exception e) {
                 logger.error("[Web] 索引笔记失败 {}: {}", snapshot.key, e.getMessage());
             }
         });
+    }
+
+    /** 在 worker 线程里执行的一次差量索引；调用方保证不在重建中。 */
+    private void indexSnapshot(NoteDto note) {
+        if (note.encrypted || note.deleted) {
+            service.removeNoteIndex(note.key);
+        } else {
+            service.indexNote(note, IndexBlocks.of(note));
+        }
+    }
+
+    /**
+     * 持锁端的自动对账：目录监听做秒级增量，定时全量核对兜底。
+     *
+     * 桌面端保存时写锁通常在这一端，桌面只读分支会直接跳过差量索引；云同步落盘的新文件
+     * 也不经过本进程的保存接口。只靠启动时「索引非空即就绪」会让这些笔记永远搜不到，
+     * 所以持锁端必须自己盯着 notes 目录。只读端不启动——写不动，且盘上那份由对端负责。
+     */
+    private void startAutoIndexing() {
+        Path dir = notesDir;
+        if (dir == null || service == null || !service.isAvailable() || service.isReadOnly()) {
+            return;
+        }
+        if (!autoIndexing.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Path root = dir.toAbsolutePath().normalize();
+            Path base = root.getParent();
+            autoStorage = new NoteFileStorage(base == null ? root.toString() : base.toString());
+            startWatcher(root);
+            int seconds = AppConfig.getInstance().getInt(ConfigKeys.INDEX_RECONCILE_SECONDS);
+            if (seconds > 0) {
+                autoScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "Web-IndexReconcile");
+                    t.setDaemon(true);
+                    return t;
+                });
+                autoScheduler.scheduleWithFixedDelay(this::reconcileAll, 0, seconds, TimeUnit.SECONDS);
+            }
+            logger.info("[Web] 索引自动对账已开启：目录监听{}", seconds > 0 ? "，每 " + seconds + " 秒全量核对" : "（全量核对已关闭）");
+        } catch (Exception e) {
+            logger.warn("[Web] 启动索引自动对账失败: {}", e.getMessage());
+        }
+    }
+
+    /** 全量核对：逐篇走差量索引，内容没变的块不会重新 embed。 */
+    private void reconcileAll() {
+        NoteFileStorage storage = autoStorage;
+        if (storage == null) {
+            return;
+        }
+        worker.submit(() -> {
+            if (rebuilding.get() || service == null || service.isReadOnly()) {
+                return;
+            }
+            List<NoteDto> notes;
+            try {
+                notes = storage.scanAllNotes();
+            } catch (Exception e) {
+                logger.warn("[Web] 索引对账扫描失败: {}", e.getMessage());
+                return;
+            }
+            for (NoteDto note : notes) {
+                if (rebuilding.get() || service == null || service.isReadOnly()) {
+                    return;
+                }
+                if (note == null || note.key == null || note.key.isEmpty()) {
+                    continue;
+                }
+                try {
+                    indexSnapshot(note);
+                } catch (Exception e) {
+                    logger.warn("[Web] 索引对账失败 {}: {}", note.key, e.getMessage());
+                }
+            }
+            publishStatus();
+            logger.info("[Web] 索引对账完成：核对 {} 篇", notes.size());
+        });
+    }
+
+    private void startWatcher(Path root) {
+        Thread t = new Thread(() -> watchLoop(root), "Web-NotesWatch");
+        t.setDaemon(true);
+        t.start();
+        watchThread = t;
+    }
+
+    private void watchLoop(Path root) {
+        try (WatchService ws = FileSystems.getDefault().newWatchService()) {
+            registerTree(root, ws);
+            while (!Thread.currentThread().isInterrupted()) {
+                WatchKey key = ws.poll(1, TimeUnit.SECONDS);
+                if (key != null) {
+                    Path watched = (Path) key.watchable();
+                    for (WatchEvent<?> event : key.pollEvents()) {
+                        if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
+                            continue;
+                        }
+                        Path child = watched.resolve((Path) event.context());
+                        if (Files.isDirectory(child)) {
+                            registerTree(child, ws);
+                        }
+                        if (!child.startsWith(root)) {
+                            continue;
+                        }
+                        Path relative = root.relativize(child);
+                        if (relative.getNameCount() < 1) {
+                            continue;
+                        }
+                        String folderName = relative.getName(0).toString();
+                        if (folderName.startsWith(".") || folderName.startsWith("_")) {
+                            continue;
+                        }
+                        Path folder = root.resolve(folderName);
+                        if (Files.isDirectory(folder)) {
+                            pendingFolders.put(folder, System.currentTimeMillis());
+                        }
+                    }
+                    key.reset();
+                }
+                flushPendingFolders();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            logger.warn("[Web] notes 目录监听退出: {}", e.getMessage());
+        }
+    }
+
+    private void registerTree(Path dir, WatchService ws) {
+        try (var stream = Files.walk(dir)) {
+            stream.filter(Files::isDirectory).forEach(d -> {
+                try {
+                    d.register(ws, StandardWatchEventKinds.ENTRY_CREATE,
+                            StandardWatchEventKinds.ENTRY_MODIFY, StandardWatchEventKinds.ENTRY_DELETE);
+                } catch (IOException e) {
+                    logger.debug("[Web] 监听目录失败 {}: {}", d, e.getMessage());
+                }
+            });
+        } catch (IOException e) {
+            logger.debug("[Web] 遍历目录失败 {}: {}", dir, e.getMessage());
+        }
+    }
+
+    private void flushPendingFolders() {
+        long now = System.currentTimeMillis();
+        for (Iterator<Map.Entry<Path, Long>> it = pendingFolders.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Path, Long> entry = it.next();
+            if (now - entry.getValue() < WATCH_DEBOUNCE_MS) {
+                continue;
+            }
+            it.remove();
+            Path folder = entry.getKey();
+            worker.submit(() -> {
+                NoteFileStorage storage = autoStorage;
+                if (storage == null || service == null || service.isReadOnly() || rebuilding.get()) {
+                    return;
+                }
+                NoteDto note = storage.loadFromFile(folder);
+                if (note == null || note.key == null || note.key.isEmpty()) {
+                    return;
+                }
+                try {
+                    indexSnapshot(note);
+                    publishStatus();
+                } catch (Exception e) {
+                    logger.warn("[Web] 目录变更索引失败 {}: {}", note.key, e.getMessage());
+                }
+            });
+        }
     }
 
     public void removeNoteIndex(String noteKey) {
@@ -425,6 +617,14 @@ public final class WebIndexer implements AutoCloseable {
 
     @Override
     public void close() {
+        ScheduledExecutorService scheduler = autoScheduler;
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+        }
+        Thread watcher = watchThread;
+        if (watcher != null) {
+            watcher.interrupt();
+        }
         worker.shutdownNow();
         if (service != null) {
             service.close();

@@ -89,6 +89,9 @@ public enum ConfigKeys {
     INDEX_SNIPPET_MAX_CHARS("index.snippet.max.chars", 200, 50, 2000, Category.INDEX, true, "结果摘要最大字数"),
     INDEX_SAVE_DELAY_MS("index.save.delay.ms", 2000L, 0L, 60000L, Category.INDEX, false, "保存后建索引延迟（毫秒）"),
     INDEX_READONLY_REFRESH_MS("index.readonly.refresh.ms", 2000, 0, 60000, Category.INDEX, false, "只读索引刷新间隔（毫秒）"),
+    // 桌面端保存时写锁常在网页端手里，桌面只读跳过差量索引；持锁端定期按磁盘对账补上。
+    // 目录监听负责秒级增量，这个间隔是兜底全量核对（0=关闭，仅保留目录监听）。
+    INDEX_RECONCILE_SECONDS("index.reconcile.interval.seconds", 300, 0, 86400, Category.INDEX, false, "索引对账间隔（秒，0=只靠目录监听）"),
     MODEL_FILE("model.file", "bge-small-zh-v1.5.onnx", null, null, Category.INDEX, true, "模型文件名"),
     MODEL_URL("model.url", "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model.onnx", null, null, Category.INDEX, false, "模型下载地址"),
     MODEL_VOCAB_URL("model.vocab.url", "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main/vocab.txt", null, null, Category.INDEX, false, "词表下载地址"),
