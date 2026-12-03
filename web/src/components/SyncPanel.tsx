@@ -58,13 +58,13 @@ export default function SyncPanel() {
 
   const blocker = !sync
     ? '正在读取同步状态…'
-    : !sync.enabled
-      ? '云同步总开关是关闭的，服务端不会连接坚果云。'
-      : !sync.configured
-        ? '坚果云凭据还没填全，需要账号与应用授权密码。'
-        : !webSyncOn
-          ? '网页端默认不参与云同步，避免浏览器会话意外触发上传。'
-          : null
+    : !sync.configured
+      ? '坚果云凭据还没填全，需要账号与应用授权密码。'
+      : !webSyncOn
+        ? '网页端默认不参与云同步，避免浏览器会话与桌面端抢版本。'
+        : null
+  // 后端把 configured 和 web.sync.enabled 折进了 enabled，只有拆开报才说得清是哪个开关没开
+  const webOff = !!sync?.configured && !webSyncOn
 
   return (
     <div className="overlay" onClick={close}>
@@ -88,7 +88,11 @@ export default function SyncPanel() {
                 <Icon name={sync && !sync.configured ? 'alert' : 'info'} size={15} />
                 <div>
                   <b>{blocker}</b>
-                  <div>在设置 → 云同步 / 网页端里打开对应开关后，这里的两个按钮才会生效。</div>
+                  <div>
+                    {webOff
+                      ? '桌面端仍会按定时上传同步笔记；要让本页直接上传/拉取，请在 设置 → 网页端 打开“网页端参与云同步”。'
+                      : '在设置 → 云同步 / 网页端里打开对应开关后，这里的两个按钮才会生效。'}
+                  </div>
                 </div>
               </div>
             ) : (
