@@ -71,6 +71,8 @@ export interface JumpTarget {
   ch: number
   nonce: number
   selectTo?: number
+  /** 保存后“把光标跟住”的自动跳转，不是人点的目录/检索结果，预览里可以按情况不跟 */
+  keepCaret?: boolean
 }
 
 export interface PrivateTarget {
@@ -247,7 +249,7 @@ interface State {
   setBlockStatus: (blockId: string, status: string) => Promise<void>
   saveBlockAttrs: (blockId: string, patch: BlockAttrsPatch) => Promise<void>
   rollbackBlock: (blockId: string, historyId: number) => Promise<void>
-  requestJump: (line: number, ch?: number, selectTo?: number) => void
+  requestJump: (line: number, ch?: number, selectTo?: number, keepCaret?: boolean) => void
 
   unlock: (key: string, password: string, useMaster: boolean) => Promise<void>
   enableEncryption: (key: string, notePassword: string, master: string) => Promise<void>
@@ -842,8 +844,8 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  requestJump(line, ch = 0, selectTo) {
-    set({ jump: { line, ch, selectTo, nonce: jumpSeq++ } })
+  requestJump(line, ch = 0, selectTo, keepCaret) {
+    set({ jump: { line, ch, selectTo, keepCaret, nonce: jumpSeq++ } })
   },
 
   // ==================== 私密笔记 ====================
@@ -1444,7 +1446,7 @@ function applySaveResult(
     unlockedKeys: [...dekVault.keys()],
   })
   if (insertions.length > 0) {
-    get().requestJump(newCaret, 0)
+    get().requestJump(newCaret, 0, undefined, true)
   }
 }
 

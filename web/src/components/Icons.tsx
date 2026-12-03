@@ -83,6 +83,12 @@ const P: Record<string, string> = {
 
 export type IconName = keyof typeof P | string
 
+/** 命令式场景（脑图叠层徽标等）用的 HTML 字符串版本；路径是常量，无注入面。 */
+export function iconSvg(name: IconName, size = 14): string {
+  const d = P[name] ?? P.info
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${d}"/></svg>`
+}
+
 interface IconProps extends Omit<SVGProps<SVGSVGElement>, 'name'> {
   name: IconName
   size?: number

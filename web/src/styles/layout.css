@@ -331,8 +331,10 @@
   grid-template-columns: minmax(0, 1fr) 0;
 }
 
+/* 预览模式：编辑面板 display:none 会退出栅格流，预览成为唯一栅格子项，
+   所以轨道必须只留一条，否则它会被塞进原本留给编辑器的 0 宽轨道里。 */
 .split.mode-preview {
-  grid-template-columns: 0 minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .split.mode-editor .preview-pane,

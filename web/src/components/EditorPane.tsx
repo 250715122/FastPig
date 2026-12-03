@@ -29,6 +29,7 @@ import { Icon } from './Icons'
 import { byteLength, countLines, visibleChars } from '../lib/format'
 import { useBlocks } from '../lib/blocks'
 import { findMatches, useFind } from '../lib/find'
+import { setEditorView } from '../lib/editor-bridge'
 
 const KU_RE = /<!--\s*ku:[^>]*-->/g
 
@@ -194,6 +195,12 @@ const TOOLS = [
   { icon: 'check', title: '任务列表', run: (v: EditorView) => prefixLines(v, '- [ ] ') },
   { icon: 'link', title: '链接', run: (v: EditorView) => surround(v, '[', '](https://)', '链接文字') },
   { icon: 'table', title: '表格', run: (v: EditorView) => insertBlock(v, '| 列 A | 列 B |\n| --- | --- |\n|  |  |') },
+  {
+    icon: 'tree',
+    title: '插入思维导图（点预览里的节点即可编辑）',
+    run: (v: EditorView) =>
+      insertBlock(v, '```mermaid\nmindmap\n  root((中心主题))\n    分支一\n      子项\n    分支二\n```'),
+  },
   { icon: 'sparkles', title: '数学公式', run: (v: EditorView) => insertBlock(v, '$$\nE = mc^2\n$$') },
 ]
 
@@ -361,10 +368,12 @@ export default function EditorPane() {
       }),
     })
     viewRef.current = view
+    setEditorView(view)
     useStore.getState().setCaretLine(view.state.doc.lineAt(view.state.selection.main.head).number)
     setReady((n) => n + 1)
 
     return () => {
+      setEditorView(null)
       view.destroy()
       viewRef.current = null
     }

@@ -356,17 +356,7 @@ function loadMermaid() {
   return mermaidPromise
 }
 
-/** 把容器里的 .mermaid 占位渲染成 SVG；失败时降级为源码展示，不阻断预览。 */
-export async function renderMermaidIn(root: HTMLElement, theme: string): Promise<void> {
-  const nodes = Array.from(root.querySelectorAll<HTMLElement>('.mermaid'))
-  if (nodes.length === 0) return
-  let mermaid: Awaited<ReturnType<typeof loadMermaid>>
-  try {
-    mermaid = await loadMermaid()
-  } catch {
-    for (const node of nodes) fallbackMermaid(node)
-    return
-  }
+function applyMermaidConfig(mermaid: Awaited<ReturnType<typeof loadMermaid>>, theme: string) {
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
@@ -376,21 +366,206 @@ export async function renderMermaidIn(root: HTMLElement, theme: string): Promise
     sequence: { useMaxWidth: true },
     gantt: { useMaxWidth: true },
   })
+}
 
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i]
-    const src = node.parentElement?.querySelector<HTMLPreElement>('.mermaid-src')?.textContent ?? ''
-    if (!src.trim()) continue
+let viewSeq = 0
+
+/**
+ * 单独渲染一段 mermaid 源码。脑图折叠后要按可见节点重排，只能重画一次。
+ * 失败返回 null，由调用方决定保留上一版还是降级。
+ */
+export async function renderMermaidSvg(src: string, theme: string): Promise<string | null> {
+  let mermaid: Awaited<ReturnType<typeof loadMermaid>>
+  try {
+    mermaid = await loadMermaid()
+  } catch {
+    return null
+  }
+  applyMermaidConfig(mermaid, theme)
+  try {
+    const { svg } = await mermaid.render(`fp-mmdv-${Date.now()}-${++viewSeq}`, src)
+    return svg
+  } catch {
+    return null
+  }
+}
+
+// ===== 脑图配色采样：方向视图（flowchart）要穿成中心扩散那一套 =====
+
+export interface MmdPaletteSection {
+  /** 节点填充（mermaid 的 cScale 色） */
+  fill: string
+  /** 节点文字颜色 */
+  text: string
+  /** 这个分支的边颜色 */
+  edge: string
+}
+
+export interface MmdPalette {
+  /** 一级分支（section 0..10）的配色 */
+  sections: MmdPaletteSection[]
+  root: { fill: string; text: string }
+  /** 边宽随子节点深度变化，下标 0 是深度 1 */
+  edgeWidths: string[]
+}
+
+const paletteCache = new Map<string, MmdPalette | null>()
+
+function computedOf(el: Element | null): CSSStyleDeclaration | null {
+  return el ? getComputedStyle(el) : null
+}
+
+function nodeFillOf(node: Element | null): string {
+  if (!node) return ''
+  const bg = node.querySelector(':scope > path.node-bkg, :scope > .node-bkg, :scope > path, :scope > rect, :scope > circle')
+  return computedOf(bg)?.fill ?? ''
+}
+
+function nodeTextOf(node: Element | null): string {
+  if (!node) return ''
+  const span = node.querySelector('span')
+  const spanColor = computedOf(span)?.color
+  if (spanColor) return spanColor
+  const text = node.querySelector('text')
+  if (text) return computedOf(text)?.fill ?? ''
+  const label = node.querySelector('.label')
+  return computedOf(label)?.fill ?? computedOf(label)?.color ?? ''
+}
+
+/**
+ * 用同一个 mermaid 主题渲染一张迷你脑图，把各 section 的填充/文字/边色和
+ * 各深度的边宽采下来。方向视图套上这套值，切到 LR/RL/TB/BT 后观感与
+ * 中心扩散一致；换主题（paper/dark）时按主题重新采。
+ */
+export async function sampleMindmapPalette(theme: string): Promise<MmdPalette | null> {
+  if (paletteCache.has(theme)) return paletteCache.get(theme) ?? null
+  let mermaid: Awaited<ReturnType<typeof loadMermaid>>
+  try {
+    mermaid = await loadMermaid()
+  } catch {
+    return null
+  }
+  applyMermaidConfig(mermaid, theme)
+
+  // 11 个一级分支覆盖 section 0..10（mermaid 按 index % 11 分 section）；
+  // 第 0 支拉深到 5 层，顺便采各深度的边宽
+  const lines = ['mindmap', '  root((r))']
+  for (let i = 0; i < 11; i++) {
+    lines.push(`    b${i}`)
+    if (i === 0) {
+      let indent = 6
+      for (const label of ['c0', 'd0', 'e0', 'f0', 'g0']) {
+        lines.push(`${' '.repeat(indent)}${label}`)
+        indent += 2
+      }
+    }
+  }
+
+  let svg: string
+  try {
+    const out = await mermaid.render(`fp-mmd-pal-${Date.now()}-${++viewSeq}`, lines.join('\n'))
+    svg = out.svg
+  } catch {
+    paletteCache.set(theme, null)
+    return null
+  }
+
+  const host = document.createElement('div')
+  host.style.cssText = 'position:fixed;left:-20000px;top:0;width:1000px;visibility:hidden;pointer-events:none'
+  host.innerHTML = svg
+  document.body.appendChild(host)
+  try {
+    const rootEl = host.querySelector('g.mindmap-node.section-root')
+    const sections: MmdPaletteSection[] = []
+    for (let k = 0; k < 11; k++) {
+      const node = host.querySelector(`g.mindmap-node.section-${k}`)
+      const edge = computedOf(host.querySelector(`path.section-edge-${k}`))
+      sections.push({
+        fill: nodeFillOf(node) || '#f4f4f4',
+        text: nodeTextOf(node) || '#333333',
+        edge: edge?.stroke || '#f4f4f4',
+      })
+    }
+    const edgeWidths: string[] = []
+    for (let d = 1; d <= 5; d++) {
+      const w = computedOf(host.querySelector(`path.edge-depth-${d}`))?.strokeWidth
+      edgeWidths.push(w || '3px')
+    }
+    const palette: MmdPalette = {
+      sections,
+      root: { fill: nodeFillOf(rootEl) || '#b4b4b4', text: nodeTextOf(rootEl) || '#333333' },
+      edgeWidths,
+    }
+    paletteCache.set(theme, palette)
+    return palette
+  } finally {
+    host.remove()
+  }
+}
+
+/**
+ * 上一次画好的图。正文一改，React 会把 .mermaid 占位重建成空壳，而 mermaid 重画是异步的，
+ * 中间那块图会整个塌没、页面跟着往上跳；先把旧图贴回去占住高度，新图画好再换上来。
+ */
+const lastMermaid = new Map<string, { src: string; theme: string; svg: string }>()
+const LAST_MERMAID_MAX = 40
+
+function mermaidSrcOf(node: HTMLElement): string {
+  return node.parentElement?.querySelector<HTMLPreElement>('.mermaid-src')?.textContent ?? ''
+}
+
+function fitMermaidSvg(node: HTMLElement) {
+  node.classList.remove('failed')
+  const svgEl = node.querySelector('svg')
+  if (svgEl) {
+    svgEl.style.maxWidth = '100%'
+    svgEl.removeAttribute('height')
+  }
+}
+
+/** 把容器里的 .mermaid 占位渲染成 SVG；失败时降级为源码展示，不阻断预览。 */
+export async function renderMermaidIn(root: HTMLElement, theme: string, scope = ''): Promise<void> {
+  const nodes = Array.from(root.querySelectorAll<HTMLElement>('.mermaid'))
+  if (nodes.length === 0) return
+
+  const todo: { node: HTMLElement; key: string; src: string }[] = []
+  nodes.forEach((node, idx) => {
+    const src = mermaidSrcOf(node)
+    if (!src.trim()) return
+    const key = `${scope}\u0000${node.dataset.mermaid || idx}`
+    const hit = lastMermaid.get(key)
+    if (hit && !node.querySelector('svg') && !node.classList.contains('failed')) node.innerHTML = hit.svg
+    if (hit && hit.src === src && hit.theme === theme) {
+      node.dataset.rendered = theme
+      fitMermaidSvg(node)
+      return
+    }
+    todo.push({ node, key, src })
+  })
+  if (todo.length === 0) return
+
+  let mermaid: Awaited<ReturnType<typeof loadMermaid>>
+  try {
+    mermaid = await loadMermaid()
+  } catch {
+    for (const { node } of todo) fallbackMermaid(node)
+    return
+  }
+  applyMermaidConfig(mermaid, theme)
+
+  for (let i = 0; i < todo.length; i++) {
+    const { node, key, src } = todo[i]
     if (node.dataset.rendered === theme) continue
     try {
       const { svg } = await mermaid.render(`fp-mmd-${Date.now()}-${i}`, src)
       node.innerHTML = svg
       node.dataset.rendered = theme
-      node.classList.remove('failed')
-      const svgEl = node.querySelector('svg')
-      if (svgEl) {
-        svgEl.style.maxWidth = '100%'
-        svgEl.removeAttribute('height')
+      fitMermaidSvg(node)
+      lastMermaid.set(key, { src, theme, svg })
+      while (lastMermaid.size > LAST_MERMAID_MAX) {
+        const oldest = lastMermaid.keys().next()
+        if (oldest.done) break
+        lastMermaid.delete(oldest.value)
       }
     } catch {
       fallbackMermaid(node)
