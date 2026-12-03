@@ -41,13 +41,13 @@ class IndexBlocksTest {
     }
 
     @Test
-    @DisplayName("首文档是笔记名文档，正文就是 key 本身")
+    @DisplayName("首文档是笔记名文档，正文含 key 与描述")
     void noteDocComesFirst() {
         List<KnowledgeBlock> blocks = IndexBlocks.of(note("mysql", NOTE));
         KnowledgeBlock first = blocks.get(0);
         assertEquals("mysql" + IndexBlocks.NOTE_SUFFIX, first.id());
         assertTrue(IndexBlocks.isNoteDoc(first));
-        assertEquals("mysql", IndexTextBuilder.build(first));
+        assertEquals("mysql\nMySQL 运维", IndexTextBuilder.build(first));
         assertEquals(1, first.startLine());
     }
 

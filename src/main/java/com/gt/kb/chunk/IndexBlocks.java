@@ -41,15 +41,17 @@ public final class IndexBlocks {
                 || KbDirectory.AGGREGATE_KEY.equals(note.key)) {
             return out;
         }
+        String desc = descOf(note);
+        // 笔记名文档的正文放描述：标题仍是 key，直接输入 key 照常召回；
+        // 只放 key 的话，按中文标题/描述联想（非冒号前缀）永远命中不了笔记名文档。
         out.add(new KnowledgeBlock(note.key + NOTE_SUFFIX, note.key, note.key, 0,
-                List.of(), "", 1, 1, null, BlockMeta.EMPTY));
+                List.of(), desc, 1, 1, null, BlockMeta.EMPTY));
 
         // 标了敏感的块一个索引文档都不留；它的二次切分段（父ID#pN）也算在父块头上。
         Map<String, Integer> secret = BlockSensitivity.secretIdLines(note.bodyMd);
         // high 只挡 AI 出口，人档位照常搜得到，所以照样进索引，靠查询期的档位过滤排除。
         Map<String, Integer> high = BlockSensitivity.highIdLines(note.bodyMd);
         List<BlockStatus.Mark> restricted = BlockStatus.restrictedMarks(note.bodyMd);
-        String desc = descOf(note);
         ChunkProfile profile = ChunkProfile.forNote(note.noteType, note.layer);
         DefaultChunker chunker = new DefaultChunker();
         Map<String, KnowledgeBlock> parents = new HashMap<>();
