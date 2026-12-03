@@ -147,6 +147,8 @@ REM 注意：使用 --verbose 来查看详细输出
 REM 使用 jlink 裁剪 JRE，只包含必要的 Java 模块，大幅减小打包体积
 REM jdk.httpserver 提供 com.sun.net.httpserver，网页端 WebMain 靠它监听端口；
 REM 漏掉它的话装完包用自带 runtime 起网页端会直接 NoClassDefFoundError。
+REM jdk.crypto.ec 提供 ECDHE/X25519；漏掉的话自带 runtime 只剩 RSA/有限域 DHE，
+REM 任何只收 EC 的 HTTPS（如 Mermaid 渲染用的 kroki.io）都会 TLS handshake_failure。
 call "%JPACKAGE%" ^
     --input target ^
     --name FastPig ^
@@ -155,7 +157,7 @@ call "%JPACKAGE%" ^
     --type app-image ^
     --dest . ^
     --icon target\FastPig.ico ^
-    --add-modules java.base,java.desktop,java.sql,java.logging,java.naming,java.xml,java.datatransfer,java.prefs,java.management,jdk.httpserver,jdk.unsupported ^
+    --add-modules java.base,java.desktop,java.sql,java.logging,java.naming,java.xml,java.datatransfer,java.prefs,java.management,jdk.httpserver,jdk.unsupported,jdk.crypto.ec ^
     --jlink-options "--strip-debug --no-man-pages --no-header-files --compress=2" ^
     --verbose
 
